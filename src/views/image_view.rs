@@ -51,6 +51,12 @@ impl ImageZoom {
         self.path = Some(path);
         self.scale = Some(scale);
     }
+
+    /// Where the pane was last painted.
+    #[cfg(test)]
+    pub(crate) fn pane_bounds(&self) -> Bounds<Pixels> {
+        self.scroll.bounds()
+    }
 }
 
 /// The scale at which `image` just fits `pane`: never above 1.0, a small picture isn't
@@ -171,7 +177,7 @@ impl Kyde {
             ImagePane::Browse => "image-scroll",
             ImagePane::Diff => "diff-image-scroll",
         };
-        let img = crate::widgets::safe_img::local(abs);
+        let img = crate::widgets::safe_img::local(abs).debug_selector(|| "image-preview".into());
 
         // ⌘-scroll zooms about the pointer; a double-click flips between fit and actual size.
         // Both sit on the content, inside the scrolling pane, so a zoom is taken before the
@@ -213,9 +219,12 @@ impl Kyde {
                         .w(px(image.width * scale))
                         .h(px(image.height * scale)),
                 ),
-            // Fit: the layout scales it down to the pane, nothing to measure.
+            // Fit: the layout scales it down to the pane, nothing to measure. `flex` is
+            // load-bearing: a picture in a block box takes the box's width and its own shape,
+            // whatever height it is given, so a tall one hung out of the bottom of the pane.
             _ => div()
                 .size_full()
+                .flex()
                 .p(px(PAD))
                 .child(img.size_full().object_fit(ObjectFit::ScaleDown)),
         }

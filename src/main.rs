@@ -6063,6 +6063,38 @@ mod gpui_smoke_tests {
             .unwrap();
     }
 
+    /// A picture taller than its pane opens with all of it in view: its box is the pane's
+    /// (it is scaled down inside it), not the pane's width at the picture's shape, hanging
+    /// off the bottom.
+    #[gpui::test]
+    fn a_tall_image_opens_with_the_whole_picture_in_its_pane(cx: &mut TestAppContext) {
+        let (handle, dir) = boot(cx);
+        image::RgbaImage::new(100, 4000)
+            .save(dir.join("tall.png"))
+            .unwrap();
+        handle
+            .update(cx, |k, _w, cx| {
+                k.switch_mode(Mode::Browse, cx);
+                k.open_file(PathBuf::from("tall.png"), cx);
+            })
+            .unwrap();
+        let mut vcx = gpui::VisualTestContext::from_window(handle.into(), cx);
+        // The picture loads, then the pane's size is known a frame after it first paints.
+        for _ in 0..4 {
+            vcx.update(|w, _| w.refresh());
+            vcx.run_until_parked();
+        }
+        let pane = handle
+            .update(&mut vcx, |k, _w, _cx| k.browse.image_zoom.pane_bounds())
+            .unwrap();
+        let picture = vcx.debug_bounds("image-preview").expect("the picture");
+        assert!(pane.size.height > gpui::px(100.0), "{pane:?}");
+        assert!(
+            picture.top() >= pane.top() && picture.bottom() <= pane.bottom(),
+            "the picture {picture:?} hangs out of its pane {pane:?}"
+        );
+    }
+
     /// Tab state machine: opening files appends unique permanent tabs and activates the last;
     /// closing a non-active tab leaves the active one; closing the active tab falls back to a
     /// neighbour; closing the last empties the editor.
