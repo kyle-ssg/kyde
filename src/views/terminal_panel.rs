@@ -188,6 +188,11 @@ impl Kyde {
             // Inside the right column already (right of the full-height rail) → no left pad;
             // aligns with the body island above it.
             .pr(px(theme::FRAME_GAP))
+            // Over the system sidebar the panel keeps to the solid side: it starts where the
+            // content does, and the sidebar runs down beside it.
+            .when_some(self.glass_seam(self.agents_only(), cx), |d, x| {
+                d.pl(px((x - RAIL_W + theme::FRAME_GAP).max(0.0)))
+            })
             // Maximized has no body above it, so it needs the top frame gap the body used to
             // provide; docked mode gets its top spacing from the resize divider instead.
             .when(self.term.panel.maximized, |d| d.pt(px(theme::FRAME_GAP)))

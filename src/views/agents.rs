@@ -5797,7 +5797,12 @@ impl Kyde {
             .flex_col()
             .w(px(self.agents.sidebar_w))
             .flex_none()
-            .h_full()
+            // Over the system sidebar it runs down beside a docked terminal to the window's
+            // bottom (stretched by its row, so the negative margin lengthens it).
+            .map(|d| match self.glass_panel_drop(cx) {
+                drop if drop > 0.0 => d.mb(px(-drop)),
+                _ => d.h_full(),
+            })
             .bg(chrome::side_fill(cx))
             // An Agents-only window over glass has no title row: clear the traffic lights.
             .when(self.agents_only() && chrome::glass_on(cx), |d| {

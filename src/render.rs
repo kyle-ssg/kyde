@@ -672,9 +672,31 @@ impl Kyde {
     /// The same for a side panel inside the body, which also takes back the body's bottom
     /// gap: it has no island to float there, so its own padding is all that's under it —
     /// the same space as beside it.
+    ///
+    /// And it runs down beside a docked terminal panel, which keeps to the solid side too.
     pub(crate) fn glass_panel_drop(&self, cx: &App) -> f32 {
-        match self.glass_side_drop(cx) {
-            drop if drop > 0.0 => drop + theme::FRAME_GAP,
+        if !chrome::glass_on(cx) {
+            return 0.0;
+        }
+        match self.glass_side_drop(cx) + self.term_docked_h() {
+            below if below > 0.0 => below + theme::FRAME_GAP,
+            _ => 0.0,
+        }
+    }
+
+    /// Whether the terminal panel is up in the main window, and whether it fills the column.
+    fn term_shown(&self) -> (bool, bool) {
+        let shown = cfg!(feature = "terminal")
+            && self.term.panel.open
+            && self.repo_root.is_some()
+            && !self.agents_only();
+        (shown, shown && self.term.panel.maximized)
+    }
+
+    /// Height the terminal panel takes under the body when docked (0 when it isn't).
+    fn term_docked_h(&self) -> f32 {
+        match self.term_shown() {
+            (true, false) => self.term.height,
             _ => 0.0,
         }
     }
@@ -689,7 +711,8 @@ impl Kyde {
         // The rail's width includes the gap after it; an Agents-only window has no rail.
         let left = if only { theme::FRAME_GAP } else { RAIL_W };
         let panel = match self.mode {
-            _ if self.diff_view_open => None,
+            // No side panel on screen: the full-screen diff, a maximized terminal.
+            _ if self.diff_view_open || self.term_shown().1 => None,
             Mode::Agents if !self.agents.sidebar_hidden => Some(self.agents.sidebar_w),
             Mode::Browse | Mode::Commit if !self.browse.tree_collapsed => {
                 Some(self.browse.tree_width)

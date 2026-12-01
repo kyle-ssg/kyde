@@ -402,8 +402,10 @@ run_one() {
         plugins)          shoot_until plugins          plugins.png          window ;;
         plugins-window)   shoot_until plugins-window   plugins-window.png   region ;;
         markdown-support) shoot_until markdown-support markdown-support.png window ;;
-        go-to-file)       shoot_until go-to-file       go-to-file.png       window ;;
-        find-in-files)    shoot_until find-in-files    find-in-files.png    window ;;
+        # The finder is a window of its own, on glass (KYDE_SHOT_OWN_FINDER asks a shot run for
+        # it): a region grab takes the main window with it floating over.
+        go-to-file)       shoot_until go-to-file       go-to-file.png       region KYDE_SHOT_OWN_FINDER=1 ;;
+        find-in-files)    shoot_until find-in-files    find-in-files.png    region KYDE_SHOT_OWN_FINDER=1 ;;
         find-diff)        shoot_until find-diff        find-diff.png        window KYDE_SHOT_REPO="$DIFF_REPO" KYDE_SHOT_QUERY="chan" ;;
         rollback)         shoot_until rollback         rollback.png         region KYDE_SHOT_REPO="$DIFF_REPO" ;;
         history)          shoot_until history          history.png          window KYDE_SHOT_REPO="$HIST_REPO" ;;
