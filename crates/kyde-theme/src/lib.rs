@@ -500,8 +500,9 @@ impl Theme {
     }
 
     /// This palette with the system's colours in place of its surfaces, text, separators and
-    /// accent — and, for Kyde Dark, its git-status colours, which become the system's green /
-    /// blue / red / orange so a badge is as bright as the system's own icons. (Kyde Light
+    /// accent — and, for Kyde Dark, its git-status colours, which follow the system's green /
+    /// blue / red / orange (softened towards the label colour) so a badge sits with the
+    /// system's own icons. (Kyde Light
     /// keeps its darker ones: status colours tint file names, and the system's are too pale
     /// to read as text on white. The colour-vision presets keep theirs, tuned to stay apart.)
     /// Diff tints and syntax have no system counterpart and stay the palette's own. The system's translucent colours are laid over the content surface,
@@ -533,7 +534,16 @@ impl Theme {
         // Kyde Dark's own status colours, and nobody else's.
         let dark_status = hex::of(self.status_added) == hex::of(Theme::default().status_added)
             && hex::of(self.status_modified) == hex::of(Theme::default().status_modified);
-        let status = |system: Rgba, own: Rgba| if dark_status { system } else { own };
+        // A third of the way to the label colour: the system keeps its pure colours for
+        // icons, and a status colour is also a file name's text, where pure blue on a dark
+        // surface is harsh.
+        let status = |system: Rgba, own: Rgba| {
+            if dark_status {
+                over(Rgba { a: 0.3, ..s.label }, system)
+            } else {
+                own
+            }
+        };
         Theme {
             status_added: status(s.green, self.status_added),
             status_untracked: status(s.green, self.status_untracked),
@@ -1238,9 +1248,10 @@ mod tests {
             approx(t.syn_identifier, 0xDDDDDD),
             "plain code follows the text"
         );
+        // The system's green, a third of the way to the label colour.
         assert!(
-            approx(t.status_added, 0x30D158),
-            "Kyde Dark's badges are the system's"
+            approx(t.status_added, 0x6EDF8A),
+            "Kyde Dark's badges follow the system's"
         );
         // No system counterpart: the palette's own.
         assert_eq!(hex::of(t.syn_keyword), hex::of(base.syn_keyword));
