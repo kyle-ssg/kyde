@@ -630,9 +630,18 @@ impl Kyde {
         self.watch_off = None;
         let Some(root) = root else { return };
         let (tx, mut rx) = futures::channel::mpsc::unbounded::<()>();
+        let (gap_tx, mut gaps) = futures::channel::mpsc::unbounded::<notify::Error>();
         let own = own_dirs_inside(&root);
         let watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
-            let Ok(ev) = res else { return };
+            let ev = match res {
+                Ok(ev) => ev,
+                // Part of the project the watcher couldn't cover — see `note_watch_gaps`.
+                Err(e) => {
+                    let _ = gap_tx.unbounded_send(e);
+                    let _ = tx.unbounded_send(());
+                    return;
+                }
+            };
             // Skip events that touch ONLY `.git`-internal paths — our own git commands
             // churn the index/refs constantly — or only Kyde's own folders (see
             // `own_dirs_inside`). An empty path list (a backend rescan) still passes
@@ -655,6 +664,8 @@ impl Kyde {
             return self.note_live_refresh_off(&e, &root);
         }
         self.fs_watcher = Some(watcher);
+        // The walk has already reported the folders it couldn't watch.
+        self.note_watch_gaps(&mut gaps, &root);
         let watched = root;
         cx.spawn(async move |this, cx| {
             while rx.next().await.is_some() {
@@ -671,6 +682,7 @@ impl Kyde {
                     .update(cx, |this, cx| {
                         // Still the same project? (The user may have switched away.)
                         if this.watch_root.as_deref() == Some(watched.as_path()) {
+                            this.note_watch_gaps(&mut gaps, &watched);
                             this.refresh(cx);
                         }
                     })
@@ -687,10 +699,36 @@ impl Kyde {
     /// is focused again: the status bar says so for as long as that project is open. A
     /// folder that vanished needs no note.
     fn note_live_refresh_off(&mut self, e: &notify::Error, root: &std::path::Path) {
-        self.watch_off = live_refresh_off(e, root).map(|why| {
+        self.watch_off = live_refresh_off(e, root, false).map(|why| {
             eprintln!("Live refresh off: {why}");
-            why.into()
+            WatchOff {
+                partial: false,
+                why: why.into(),
+            }
         });
+    }
+
+    /// The watcher is running but the OS refused part of the project (Linux: a folder Kyde
+    /// can't read, or the inotify limit met by a folder made later). Those refusals come
+    /// through the watcher's handler, not from `watch`, and the rest is still watched: the
+    /// status bar names the first one.
+    fn note_watch_gaps(
+        &mut self,
+        gaps: &mut futures::channel::mpsc::UnboundedReceiver<notify::Error>,
+        root: &std::path::Path,
+    ) {
+        while let Ok(e) = gaps.try_recv() {
+            if self.watch_off.is_some() {
+                continue;
+            }
+            self.watch_off = live_refresh_off(&e, root, true).map(|why| {
+                eprintln!("Live refresh limited: {why}");
+                WatchOff {
+                    partial: true,
+                    why: why.into(),
+                }
+            });
+        }
     }
 
     /// Record a failed git operation so the user sees it (op-error banner) instead of a
@@ -929,11 +967,20 @@ impl Kyde {
     }
 }
 
+/// What the OS won't watch, for the status bar: the whole project (live refresh is off), or
+/// only part of it while the rest is still watched.
+pub(crate) struct WatchOff {
+    /// The watcher is running; only what `why` names is missed.
+    pub(crate) partial: bool,
+    /// The tooltip: what the OS refused, and what that costs.
+    pub(crate) why: SharedString,
+}
+
 /// Why live refresh is off for a project the OS won't watch (the status bar's tooltip), or
 /// `None` when there is nothing to say (the folder vanished). Linux's inotify needs one watch
 /// per folder, so a big tree (`node_modules`, a monorepo) can exhaust the per-user limit,
-/// which macOS's `FSEvents` doesn't have.
-fn live_refresh_off(e: &notify::Error, root: &std::path::Path) -> Option<String> {
+/// which macOS's `FSEvents` doesn't have. `partial`: the rest of the project is still watched.
+fn live_refresh_off(e: &notify::Error, root: &std::path::Path, partial: bool) -> Option<String> {
     use notify::ErrorKind;
     let why = match &e.kind {
         ErrorKind::PathNotFound => return None,
@@ -956,9 +1003,11 @@ fn live_refresh_off(e: &notify::Error, root: &std::path::Path) -> Option<String>
             }
         }
     };
-    Some(format!(
-        "{why}. Outside changes show when you switch back to Kyde."
-    ))
+    Some(if partial {
+        format!("{why}. Outside changes Kyde misses show when you switch back to it.")
+    } else {
+        format!("{why}. Outside changes show when you switch back to Kyde.")
+    })
 }
 
 #[cfg(test)]
@@ -970,20 +1019,23 @@ mod tests {
     fn a_refused_watch_says_live_refresh_is_off() {
         use notify::{Error, ErrorKind};
         let root = std::path::Path::new("/p");
-        let limit = live_refresh_off(&Error::new(ErrorKind::MaxFilesWatch), root).unwrap();
+        let limit = live_refresh_off(&Error::new(ErrorKind::MaxFilesWatch), root, false).unwrap();
         assert!(limit.contains("file-watch limit"), "{limit}");
         assert!(limit.contains("fs.inotify.max_user_watches"), "{limit}");
         let denied = || Error::io(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
-        let at = live_refresh_off(&denied().add_path("/p/db/data".into()), root).unwrap();
+        let at = live_refresh_off(&denied().add_path("/p/db/data".into()), root, false).unwrap();
         assert!(
             at.starts_with("Can't watch db/data: permission denied"),
             "{at}"
         );
-        let anywhere = live_refresh_off(&denied(), root).unwrap();
+        let anywhere = live_refresh_off(&denied(), root, false).unwrap();
         assert!(
             anywhere.starts_with("Can't watch this project"),
             "{anywhere}"
         );
-        assert_eq!(live_refresh_off(&Error::path_not_found(), root), None);
+        assert_eq!(
+            live_refresh_off(&Error::path_not_found(), root, false),
+            None
+        );
     }
 }

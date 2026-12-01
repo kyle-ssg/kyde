@@ -2962,9 +2962,10 @@ struct Kyde {
     fs_watcher: Option<notify::RecommendedWatcher>,
     /// The project `fs_watcher` is rooted at — a mismatch with `repo_root` re-arms it.
     watch_root: Option<PathBuf>,
-    /// Why the OS refused to watch `watch_root` (Linux: e.g. the inotify watch limit), so
-    /// the status bar can say live refresh is off. `None` while watching normally.
-    watch_off: Option<SharedString>,
+    /// What the OS refused to watch under `watch_root` (Linux: e.g. the inotify watch limit,
+    /// a folder Kyde can't read), so the status bar can say live refresh is off or limited.
+    /// `None` while watching normally.
+    watch_off: Option<app::WatchOff>,
 
     // Bottom terminal panel — control state + (feature-gated) PTY tab views, grouped into
     // one sub-struct (see `TermState`).
@@ -5660,9 +5661,8 @@ mod gpui_smoke_tests {
             .unwrap();
     }
 
-    /// Linux: when the OS won't watch the project (here a folder Kyde can't read; in the
-    /// wild, usually the inotify watch limit), the status bar says live refresh is off
-    /// instead of silently waiting for a window refocus.
+    /// Linux: a folder Kyde can't read is the one part of the project left unwatched, and
+    /// the status bar says so instead of silently waiting for a window refocus.
     #[cfg(target_os = "linux")]
     #[gpui::test]
     fn a_project_the_os_wont_watch_says_live_refresh_is_off(cx: &mut TestAppContext) {
@@ -5679,9 +5679,9 @@ mod gpui_smoke_tests {
                 k.watch_root = None; // re-arm on the same project
                 k.sync_fs_watcher(cx);
                 if unreadable {
-                    let why = k.watch_off.clone().unwrap_or_default();
-                    assert!(why.starts_with("Can't watch locked:"), "{why}");
-                    assert!(k.fs_watcher.is_none());
+                    let off = k.watch_off.as_ref().expect("the gap is noted");
+                    assert!(off.why.starts_with("Can't watch locked:"), "{}", off.why);
+                    assert!(off.partial && k.fs_watcher.is_some(), "the rest is watched");
                 }
             })
             .unwrap();

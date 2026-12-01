@@ -208,16 +208,21 @@ impl Kyde {
                     .items_center()
                     .flex_none()
                     .gap_2()
-                    // The OS wouldn't watch this project: outside changes wait for a refocus.
-                    .when_some(self.watch_off.clone(), |d, why| {
+                    // The OS wouldn't watch this project, or part of it: outside changes
+                    // there wait for a refocus.
+                    .when_some(self.watch_off.as_ref(), |d, off| {
                         d.child(
                             div()
                                 .id("live-refresh-off")
                                 .flex_none()
                                 .px_2()
                                 .text_color(bar_text)
-                                .tooltip(ui::tip(why))
-                                .child("Live refresh off"),
+                                .tooltip(ui::tip(off.why.clone()))
+                                .child(if off.partial {
+                                    "Live refresh limited"
+                                } else {
+                                    "Live refresh off"
+                                }),
                         )
                     })
                     // Git listed only the first `UNTRACKED_CAP` untracked files.
