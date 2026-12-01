@@ -166,7 +166,18 @@ the rounded island panels, while `main_bg`/`panel_bg` are the island surfaces �
 as floating. `ISLAND_RADIUS` / `FRAME_GAP` are non-themeable consts. Adding a palette key means
 adding it to the CVD variants too.
 
-Fonts are not in `theme.json`. The bundled `theme::font::UI_FAMILY` = **Inter** (all chrome)
+**On macOS Kyde takes its look from the system, not from copies of it.** A built-in palette is
+drawn with the system's own colours (`platform::system_colors` → `theme::set_system_colors`:
+backgrounds, labels, separator, accent, and Kyde Dark's status colours), never written to
+`theme.json`; a palette with any colour of the user's own is drawn as saved. The window's left
+side is a real `AppKit` sidebar (`platform::glass`: an `NSSplitViewController` sidebar under
+gpui's view), and Kyde tells macOS each window is light or dark from the theme. So **nothing
+solid is painted over the sidebar**: a side panel's fills come from `chrome::side_*` (veils
+measured off Finder's sidebar), never `panel_bg` / `bg_mid` / `selected_bg`. To check a change
+there, compare with Finder at the same spot on screen, pixel against pixel — don't eyeball it.
+
+Fonts are not in `theme.json`. The bundled `theme::font::UI_FAMILY` = **Inter** (all chrome; on
+macOS the chrome uses the system font instead)
 and `FAMILY` = **JetBrains Mono** (code surfaces — diff panes + editor, and the terminal) are both
 OFL, in `assets/fonts/`, registered at startup via `main::load_fonts`. Draw with the accessors
 `font::ui_family()` / `family()` / `terminal_family()` (+ `terminal_size()`), never the consts:

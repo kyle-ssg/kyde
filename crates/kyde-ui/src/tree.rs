@@ -73,12 +73,24 @@ pub fn item<V: 'static>(
 
     // Caret column (chevron for dirs, empty spacer for files) — fixed width so the
     // checkbox/badge/name columns align across rows.
+    // A drawn chevron, not a text glyph: its size mustn't ride on the UI font's arrows.
     let caret = div()
         .w(px(16.0))
         .flex_none()
-        .text_color(t.line_number)
-        .text_size(px(theme::get().ui_font_size + 5.0))
-        .when(is_dir, |d| d.child(if expanded { "▾" } else { "▸" }));
+        .flex()
+        .items_center()
+        .when(is_dir, |d| {
+            d.child(
+                svg()
+                    .path(if expanded {
+                        "icons/chevron-down.svg"
+                    } else {
+                        "icons/chevron-right.svg"
+                    })
+                    .size(px(12.0))
+                    .text_color(t.line_number),
+            )
+        });
 
     // A real drawn checkbox (rounded square; check svg when ticked), after the caret. Its own
     // click toggles without firing the row.

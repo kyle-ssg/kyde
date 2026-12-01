@@ -45,15 +45,15 @@ impl Kyde {
                     .gap_1()
                     .px_2()
                     .py_0p5()
-                    .rounded_md()
-                    .when(active, |d| d.bg(t.selected_bg))
+                    .rounded_full()
+                    // A neutral capsule, like the editor's tabs.
+                    .when(active, |d| d.bg(t.bg_light))
                     .when(!active, |d| d.hover(|d| d.bg(t.bg_mid)))
                     .cursor_pointer()
                     .font_family(ui)
                     .text_size(px(12.0))
-                    // `selected_bg` is a subtle tint (NOT the accent fill), so the active tab
-                    // uses the general text colour — like the Settings sidebar / tree rows.
-                    // `primary_text` (white) was unreadable on the light-mode light-blue tint.
+                    // A subtle fill (NOT the accent), so the active tab uses the general text
+                    // colour: `primary_text` (white) is unreadable on a light theme's fill.
                     .text_color(if active { t.text } else { t.secondary_text })
                     .on_mouse_down(
                         MouseButton::Left,
@@ -187,7 +187,6 @@ impl Kyde {
             // provide; docked mode gets its top spacing from the resize divider instead.
             .when(self.term.panel.maximized, |d| d.pt(px(theme::FRAME_GAP)))
             .pb(px(theme::FRAME_GAP))
-            .bg(t.frame_bg)
             // No resize divider when maximized (it fills the column).
             .when(!self.term.panel.maximized, |d| d.child(divider))
             .child(island)

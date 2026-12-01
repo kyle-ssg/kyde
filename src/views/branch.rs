@@ -195,8 +195,7 @@ impl Kyde {
             .h(px(28.0))
             .mb(px(6.0))
             .px_2()
-            // Joins the surrounding chrome: same chrome colour, no separating border.
-            .bg(t.frame_bg)
+            // Joins the surrounding chrome: bare on the frame, no separating border.
             .font_family(ui)
             // Same size as the file-tree rows.
             .text_size(px(theme::get().ui_font_size + 3.0))
@@ -280,8 +279,8 @@ impl Kyde {
         } else {
             format!("+ New Branch  “{}”", q.trim())
         };
-        // Popup separators: the theme `divider` (#26272B) is invisible on the popup's
-        // `bg_mid` (#26282B), so use a faint white hairline that actually reads.
+        // Popup separators: the theme `divider` barely differs from the popup's `bg_mid`,
+        // so use a faint white hairline that actually reads.
         let sep = gpui::rgba(0xFFFFFF1A);
         let hl = self.branch.hl;
         let new_row = div()
@@ -290,9 +289,11 @@ impl Kyde {
             .py_1()
             .rounded_md()
             .cursor_pointer()
-            .when(hl == Some(0), |d| d.bg(t.selected_bg))
-            .hover(|s| s.bg(t.selected_bg))
             .text_color(t.primary)
+            .when(hl == Some(0), |d| {
+                d.bg(t.primary).text_color(t.primary_text)
+            })
+            .hover(|s| s.bg(t.primary).text_color(t.primary_text))
             .child(SharedString::from(nb_label))
             // Opens the "Create New Branch" dialog (the search text prefills the name).
             .on_mouse_down(
@@ -316,9 +317,11 @@ impl Kyde {
             .py_1()
             .rounded_md()
             .cursor_pointer()
-            .when(hl == Some(1), |d| d.bg(t.selected_bg))
-            .hover(|s| s.bg(t.selected_bg))
             .text_color(t.text)
+            .when(hl == Some(1), |d| {
+                d.bg(t.primary).text_color(t.primary_text)
+            })
+            .hover(|s| s.bg(t.primary).text_color(t.primary_text))
             .child(SharedString::from(pull_label))
             .on_mouse_down(
                 MouseButton::Left,
@@ -467,22 +470,33 @@ impl Kyde {
                             .pr_2()
                             .rounded_md()
                             .cursor_pointer()
-                            .when(lit, |d| d.bg(t.selected_bg))
-                            .hover(|s| s.bg(t.bg_light))
+                            .group("br-row")
                             .text_color(t.text)
+                            .when(lit, |d| d.bg(t.primary).text_color(t.primary_text))
+                            .hover(|s| s.bg(t.primary).text_color(t.primary_text))
                             .child(
-                                div()
-                                    .w(px(12.0))
+                                svg()
+                                    .path(if expanded {
+                                        "icons/chevron-down.svg"
+                                    } else {
+                                        "icons/chevron-right.svg"
+                                    })
+                                    .size(px(12.0))
                                     .flex_none()
-                                    .text_color(t.line_number)
-                                    .child(if expanded { "▾" } else { "▸" }),
+                                    .text_color(if lit { t.primary_text } else { t.line_number })
+                                    .group_hover("br-row", |s| s.text_color(t.primary_text)),
                             )
                             .when(!section, |d| {
                                 d.child(
                                     svg()
                                         .path("icons/folder.svg")
                                         .size(px(14.0))
-                                        .text_color(t.line_number),
+                                        .text_color(if lit {
+                                            t.primary_text
+                                        } else {
+                                            t.line_number
+                                        })
+                                        .group_hover("br-row", |s| s.text_color(t.primary_text)),
                                 )
                             })
                             .child(SharedString::from(r.label))
@@ -532,12 +546,20 @@ impl Kyde {
                             .pl(indent)
                             .pr_2()
                             .rounded_md()
-                            .when(lit, |d| d.bg(t.selected_bg))
-                            .when(!is_current, |d| {
-                                d.cursor_pointer().hover(|s| s.bg(t.selected_bg))
-                            })
+                            .group("br-row")
                             .text_color(t.text)
-                            .child(div().flex_none().text_color(t.line_number).child("⎇"))
+                            .when(lit, |d| d.bg(t.primary).text_color(t.primary_text))
+                            .when(!is_current, |d| {
+                                d.cursor_pointer()
+                                    .hover(|s| s.bg(t.primary).text_color(t.primary_text))
+                            })
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_color(if lit { t.primary_text } else { t.line_number })
+                                    .group_hover("br-row", |s| s.text_color(t.primary_text))
+                                    .child("⎇"),
+                            )
                             .child(
                                 div()
                                     .flex_1()
@@ -549,7 +571,12 @@ impl Kyde {
                                 d.child(
                                     div()
                                         .flex_none()
-                                        .text_color(t.line_number)
+                                        .text_color(if lit {
+                                            t.primary_text
+                                        } else {
+                                            t.line_number
+                                        })
+                                        .group_hover("br-row", |s| s.text_color(t.primary_text))
                                         .child(SharedString::from(s)),
                                 )
                             })
@@ -578,22 +605,54 @@ impl Kyde {
                                         .items_center()
                                         .gap_1()
                                         .flex_none()
-                                        .text_color(t.line_number)
+                                        .text_color(if lit {
+                                            t.primary_text
+                                        } else {
+                                            t.line_number
+                                        })
+                                        .group_hover("br-row", |s| s.text_color(t.primary_text))
                                         .child(
                                             svg()
                                                 .path("icons/layers.svg")
                                                 .size(px(13.0))
-                                                .text_color(t.line_number),
+                                                .text_color(if lit {
+                                                    t.primary_text
+                                                } else {
+                                                    t.line_number
+                                                })
+                                                .group_hover("br-row", |s| {
+                                                    s.text_color(t.primary_text)
+                                                }),
                                         )
                                         .child(SharedString::from(wt)),
                                 )
                             })
                             .when(is_current, |d| {
-                                d.child(div().flex_none().text_color(t.line_number).child("✓"))
+                                d.child(
+                                    div()
+                                        .flex_none()
+                                        .text_color(if lit {
+                                            t.primary_text
+                                        } else {
+                                            t.line_number
+                                        })
+                                        .group_hover("br-row", |s| s.text_color(t.primary_text))
+                                        .child("✓"),
+                                )
                             })
                             // Submenu affordance: every actionable row carries a chevron.
                             .when(!is_current, |d| {
-                                d.child(div().flex_none().text_color(t.line_number).child("›"))
+                                d.child(
+                                    div()
+                                        .flex_none()
+                                        .text_color(if lit {
+                                            t.primary_text
+                                        } else {
+                                            t.line_number
+                                        })
+                                        .group_hover("br-row", |s| s.text_color(t.primary_text))
+                                        .child("›"),
+                                )
                             })
                             // Left-click opens the branch ACTIONS menu (Checkout / Merge…)
                             // flying out LEFT of the popup — WebStorm-style, instead of

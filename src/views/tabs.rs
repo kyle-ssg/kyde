@@ -91,18 +91,17 @@ impl Kyde {
                 .px_3()
                 .h(px(28.0))
                 .flex_none()
-                .rounded_md()
+                .rounded_full()
                 .border_1()
                 .cursor_pointer()
-                // Preview (temporary) tab → the same outline + translucent-fill treatment as an
-                // active tab, but in grey instead of the accent blue, so it reads as "tentative".
-                // A permanent active tab keeps the blue; inactive permanent tabs are bare.
+                // Capsules, like a native tab bar: the active tab is a neutral fill, a preview
+                // (temporary) tab a grey outline so it reads as "tentative", the rest bare.
                 .when(preview, |d| {
                     d.bg(gpui::rgba(0x8A909022))
                         .border_color(gpui::rgb(0x6B7079))
                 })
                 .when(active && !preview, |d| {
-                    d.bg(gpui::rgba(0x3574F026)).border_color(t.primary)
+                    d.bg(t.bg_light).border_color(gpui::rgba(0x00000000))
                 })
                 .when(!active && !preview, |d| {
                     d.border_color(gpui::rgba(0x00000000))

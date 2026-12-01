@@ -3,13 +3,37 @@ use gpui::prelude::*;
 use gpui::{div, px, SharedString};
 use kyde_theme as theme;
 
-/// One pill of a tab strip, IntelliJ-style: active = subtle filled bg + faint border; inactive
+/// One pill of a tab strip, a borderless capsule: active = subtle filled bg; inactive
 /// = transparent with a hover bg. A `count` badge shows when > 0 (accent-filled when active).
 pub fn tab_pill(
     id: impl Into<gpui::ElementId>,
     label: impl Into<SharedString>,
     count: usize,
     active: bool,
+) -> gpui::Stateful<gpui::Div> {
+    let t = theme::get();
+    tab_pill_on(
+        id,
+        label,
+        count,
+        active,
+        t.bg_light,
+        t.bg_mid,
+        t.line_number,
+    )
+}
+
+/// [`tab_pill`] with its colours given: `fill` behind the active tab, `hover` under the pointer
+/// on the others, `idle` for their labels — for a strip that sits on something other than a
+/// solid panel.
+pub fn tab_pill_on(
+    id: impl Into<gpui::ElementId>,
+    label: impl Into<SharedString>,
+    count: usize,
+    active: bool,
+    fill: kyde_color::Color,
+    hover: kyde_color::Color,
+    idle: kyde_color::Color,
 ) -> gpui::Stateful<gpui::Div> {
     let t = theme::get();
     let mut d = div()
@@ -20,17 +44,10 @@ pub fn tab_pill(
         .gap(px(6.0))
         .px_3()
         .py_1()
-        .rounded_md()
+        .rounded_full()
         .cursor_pointer()
-        .when(active, |d| {
-            d.bg(t.bg_light)
-                .border_1()
-                .border_color(t.divider)
-                .text_color(t.text)
-        })
-        .when(!active, |d| {
-            d.text_color(t.line_number).hover(|d| d.bg(t.bg_mid))
-        })
+        .when(active, |d| d.bg(fill).text_color(t.text))
+        .when(!active, |d| d.text_color(idle).hover(move |d| d.bg(hover)))
         .child(label.into());
     if count > 0 {
         d = d.child(

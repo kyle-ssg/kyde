@@ -33,6 +33,21 @@ pub fn nav_down(selected: usize, len: usize) -> usize {
     }
 }
 
+/// A row of a dropdown list, highlighted the way a menu's row is: the accent with its own text
+/// colour, when `lit` (the keyboard's row, or the current choice) and under the pointer.
+pub fn popup_row(id: impl Into<ElementId>, lit: bool) -> Stateful<Div> {
+    let t = theme::get();
+    div()
+        .id(id)
+        .rounded_md()
+        .cursor_pointer()
+        .text_color(t.text)
+        .when(lit, |d| d.bg(t.primary).text_color(t.primary_text))
+        .when(!lit, |d| {
+            d.hover(|s| s.bg(t.primary).text_color(t.primary_text))
+        })
+}
+
 /// The shared picker-row pill: rounded + clickable, `selected_bg` fill when selected, else
 /// `hover_bg` on hover. `hover_bg` is explicit because it depends on the panel behind the
 /// list (a `bg_mid` panel needs a lighter `bg_light` hover to be visible at all).

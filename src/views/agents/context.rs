@@ -175,7 +175,7 @@ impl Kyde {
                         div()
                             .max_w(px(240.0))
                             .truncate()
-                            .font_family(theme::font::family())
+                            .font_family(theme::font::ui_family())
                             .child(SharedString::from(b)),
                     )
             }))
