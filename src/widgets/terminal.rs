@@ -1099,9 +1099,28 @@ impl TerminalView {
         cx.notify();
     }
 
+    /// In Claude Code: clear what it has written above its input box, scrollback included, and
+    /// leave its conversation be ([`clear_above_claude_box`]). `false` when its box isn't on
+    /// screen — another program, or a Claude dialog — and nothing was cleared.
+    fn clear_claude_text(&mut self, cx: &mut Context<Self>) -> bool {
+        if !clear_above_claude_box(&mut self.term.lock()) {
+            return false;
+        }
+        if let Some(f) = self.find.as_mut() {
+            f.cur = None;
+        }
+        cx.notify();
+        true
+    }
+
     /// Clear the scrollback + screen (iTerm "Clear Buffer"): drop history, scroll to the live
     /// region, and send Ctrl-L so the shell redraws a fresh prompt (keeping any typed input).
+    /// Claude Code only repaints its last screenful on Ctrl-L, so there the text above its
+    /// input box is cleared instead ([`Self::clear_claude_text`]).
     fn clear_screen(&mut self, cx: &mut Context<Self>) {
+        if self.clear_claude_text(cx) {
+            return;
+        }
         {
             let mut t = self.term.lock();
             t.grid_mut().clear_history();
@@ -1985,6 +2004,37 @@ fn last_prompt<T>(term: &Term<T>) -> Option<Line> {
         .find(|&l| prompt_tint(term, l).is_some())
 }
 
+/// The rule over Claude Code's input box — the `─` row right above its "❯" row (a no-break
+/// space after the mark, unlike a prompt's echo) — when the box is on screen. A dialog stands
+/// in for the box, and then there's none.
+fn claude_box_top<T>(term: &Term<T>) -> Option<Line> {
+    if term.columns() < 2 {
+        return None;
+    }
+    let grid = term.grid();
+    let input = (1..i32::try_from(term.screen_lines()).ok()?)
+        .rev()
+        .map(Line)
+        .find(|&l| grid[l][Column(0)].c == PROMPT_MARK && grid[l][Column(1)].c == '\u{a0}')?;
+    let top = Line(input.0 - 1);
+    (grid[top][Column(0)].c == '─').then_some(top)
+}
+
+/// Clear what Claude Code has written above its input box: the scrollback and every row over
+/// the box's rule. The box and its status rows stay where Claude goes on redrawing them, and
+/// Claude is told nothing, so it keeps the conversation. `false` (nothing cleared) when the box
+/// isn't on screen.
+fn clear_above_claude_box<T>(term: &mut Term<T>) -> bool {
+    let Some(top) = claude_box_top(term) else {
+        return false;
+    };
+    term.selection = None;
+    let grid = term.grid_mut();
+    grid.clear_history();
+    grid.reset_region(..top);
+    true
+}
+
 /// The prompt ⌘↑ lands on from the view's top line `top`: the newest one at or above it
 /// (`prompt_jump` puts the view a row above it). Scans back from `top`, so it stays cheap.
 fn prompt_before<T>(term: &Term<T>, top: Line) -> Option<Line> {
@@ -2150,10 +2200,11 @@ impl Render for TerminalView {
                     this.paste_text(text, cx);
                 }
             }))
-            // ⌘K clears the current (unsubmitted) input line — overrides the global commit
-            // binding in this context.
+            // ⌘K (overriding the global commit binding in this context): in Claude Code, clears
+            // what it has written, its conversation kept (⌘⌥K is its `/clear`, from the Agents
+            // view); elsewhere, the current (unsubmitted) input line.
             .on_action(cx.listener(|this, _: &crate::ClearTerminal, window, cx| {
-                if this.focus.is_focused(window) {
+                if this.focus.is_focused(window) && !this.clear_claude_text(cx) {
                     this.clear_input(cx);
                 }
             }))
@@ -3859,6 +3910,53 @@ mod tests {
         assert_eq!(prompt_before(&term, Line(0)), Some(second));
         assert_eq!(prompt_before(&term, Line(b)), Some(first));
         assert_eq!(prompt_before(&term, Line(a)), None);
+    }
+
+    /// ⌘K in Claude Code clears everything it has written above its input box — scrollback
+    /// too — and leaves the box, your draft and its status rows; where there's no box (here a
+    /// shell's "❯" prompt under a rule) it clears nothing.
+    #[test]
+    fn clearing_claude_keeps_only_its_input_box() {
+        let rows = |term: &Term<_>| -> Vec<String> {
+            (0..8)
+                .map(|l| {
+                    let row = &term.grid()[Line(l)];
+                    (0..term.columns())
+                        .map(|c| row[Column(c)].c)
+                        .collect::<String>()
+                        .trim_end()
+                        .to_string()
+                })
+                .collect()
+        };
+        let mut out = String::new();
+        for i in 0..30 {
+            out.push_str(&format!("⏺ reply {i}\r\n"));
+        }
+        out.push_str("\x1b[48;2;55;55;55m❯ a prompt\x1b[49m\r\n⏺ its answer\r\n");
+        out.push_str("────\r\n❯\u{a0}my draft\r\n────\r\n  ⏵⏵ auto mode on");
+        let mut term = term_with(40, 8, out.as_bytes());
+        assert!(clear_above_claude_box(&mut term));
+        assert_eq!(term.grid().history_size(), 0, "the scrollback goes too");
+        assert_eq!(
+            rows(&term),
+            [
+                "",
+                "",
+                "",
+                "",
+                "────",
+                "❯\u{a0}my draft",
+                "────",
+                "  ⏵⏵ auto mode on"
+            ]
+        );
+
+        let shell = "────\r\n❯ ls\r\nfile\r\n❯ ";
+        let mut term = term_with(40, 8, shell.as_bytes());
+        let before = rows(&term);
+        assert!(!clear_above_claude_box(&mut term));
+        assert_eq!(rows(&term), before);
     }
 
     /// Perf guard (see CLAUDE.md "Performance regression tests"): every frame finds the
