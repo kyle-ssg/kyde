@@ -12,7 +12,7 @@
 
 use gpui::{
     img, App, Asset, ImageAssetLoader, ImageCacheError, ImageSource, Img, RenderImage, Resource,
-    Window,
+    Size, Window,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -131,6 +131,20 @@ pub(crate) fn local(path: PathBuf) -> Img {
     img(ImageSource::Custom(Arc::new(
         move |window: &mut Window, cx: &mut App| window.use_asset::<CheckedFile>(&path, cx),
     )))
+}
+
+/// The size, in image pixels, of the picture [`local`] draws for `path`: `None` until it has
+/// loaded, and for one that was refused. Asked from a render, it redraws once it is known.
+pub(crate) fn local_size(path: &Path, window: &mut Window, cx: &mut App) -> Option<Size<f32>> {
+    let image = window
+        .use_asset::<CheckedFile>(&path.to_path_buf(), cx)?
+        .ok()?;
+    let size = image.size(0);
+    #[allow(clippy::cast_precision_loss)] // image sides are far below f32's exact integers
+    Some(Size {
+        width: size.width.0 as f32,
+        height: size.height.0 as f32,
+    })
 }
 
 /// gpui's image loader for a local file, behind [`check`].

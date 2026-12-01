@@ -45,7 +45,7 @@ pub(crate) use kyde_ui::{
 // ── per-feature views (impl Kyde blocks; see src/views/) ──
 mod views;
 pub(crate) use views::chrome;
-pub(crate) use views::{nav_keys, MenuEntry, NavTarget};
+pub(crate) use views::{nav_keys, ImagePane, ImageZoom, MenuEntry, NavTarget};
 
 // ── gpui-coupled widgets; re-aliased so `editor::`/`mdview::`/… paths stay unchanged ──
 mod widgets;
@@ -83,7 +83,7 @@ use fuzzy_matcher::FuzzyMatcher;
 use git::{ChangedFile, FileStatus, Repo};
 use gpui::PathPromptOptions;
 use gpui::{
-    actions, div, img, prelude::*, px, svg, App, Application, Bounds, Context, Entity, FocusHandle,
+    actions, div, prelude::*, px, svg, App, Application, Bounds, Context, Entity, FocusHandle,
     Focusable, FontWeight, KeyBinding, Menu, MenuItem, MouseButton, Pixels, Point, ScrollHandle,
     SharedString, Window, WindowBounds, WindowOptions,
 };
@@ -2250,6 +2250,8 @@ struct BrowseView {
     editor: Entity<CodeEditor>,
     /// Scroll handle for the editor pane — drives the hover scrollbars.
     editor_scroll: ScrollHandle,
+    /// Zoom + pan of the image preview an image tab shows.
+    image_zoom: ImageZoom,
     /// Vertical scroll handle for the markdown split's code (left) pane.
     md_editor_scroll: ScrollHandle,
     /// Vertical scroll handle for the markdown split's rendered preview (right) pane.
@@ -2335,6 +2337,7 @@ impl BrowseView {
             tree_scroll: ScrollHandle::new(),
             editor,
             editor_scroll: ScrollHandle::new(),
+            image_zoom: ImageZoom::default(),
             md_editor_scroll: ScrollHandle::new(),
             md_preview_scroll: ScrollHandle::new(),
             md_view: None,
@@ -2450,6 +2453,8 @@ struct DiffPanes {
     /// separate from `path` (which stays `None` for binary files) so the diff autosave
     /// never fires and truncates the image to empty.
     image: Option<PathBuf>,
+    /// Zoom + pan of that image's preview.
+    image_zoom: ImageZoom,
     /// Read-only diff (push/history views) — suppresses the gutter chevrons + autosave.
     readonly: bool,
     /// Base (HEAD/index) text of the diffed file, kept so we can re-diff live as the
@@ -2501,6 +2506,7 @@ impl DiffPanes {
             right,
             path: None,
             image: None,
+            image_zoom: ImageZoom::default(),
             readonly: false,
             base: String::new(),
             scroll: ScrollHandle::new(),
@@ -4263,6 +4269,19 @@ fn apply_shot(view: &mut Kyde, name: &str, window: &mut Window, cx: &mut Context
             set_packs(view, &["json"]);
             if let Ok(f) = std::env::var("KYDE_SHOT_FILE") {
                 view.open_file(PathBuf::from(f), cx);
+            }
+        }
+        // Browse an image (KYDE_SHOT_FILE): the whole picture, scaled to fit the pane —
+        // or, with KYDE_SHOT_ZOOM (points per image pixel), zoomed in on its top-left.
+        "image" => {
+            if let Ok(f) = std::env::var("KYDE_SHOT_FILE") {
+                let f = PathBuf::from(f);
+                view.open_file(f.clone(), cx);
+                let zoom = std::env::var("KYDE_SHOT_ZOOM").ok();
+                if let Some(zoom) = zoom.and_then(|z| z.parse().ok()) {
+                    let abs = view.repo_root.as_ref().map_or(f.clone(), |r| r.join(&f));
+                    view.browse.image_zoom.preset(abs, zoom);
+                }
             }
         }
         // Browse a JSON file (KYDE_SHOT_FILE) with a multi-line selection and the editor
