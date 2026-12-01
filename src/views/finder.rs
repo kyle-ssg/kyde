@@ -3,19 +3,67 @@
 
 use crate::*;
 
+/// The finder as a window of its own (macOS): its width, the most it grows to, and the fixed
+/// heights it is laid out with — the glass behind it is sized to exactly the same sum.
+#[cfg(target_os = "macos")]
+const OWN_W: f32 = 680.0;
+#[cfg(target_os = "macos")]
+const OWN_MAX_H: f32 = 480.0;
+const OWN_HEAD_H: f32 = 54.0;
+const OWN_STATUS_H: f32 = 30.0;
+const OWN_ROW_H: f32 = 36.0;
+const OWN_RADIUS: f32 = 22.0;
+
 impl Kyde {
+    /// The finder as an overlay in the main window.
     pub(crate) fn render_finder(
         &self,
         ui: &'static str,
         fs: gpui::Pixels,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
+        self.finder_view(ui, fs, false, cx)
+    }
+
+    /// The finder's panel: as the overlay it has always been, or (`own`, macOS) laid out for a
+    /// window of its own on glass — Spotlight's shape: a lens and the query, then tall rows
+    /// whose highlight is a soft veil in a rounded pill.
+    fn finder_view(
+        &self,
+        ui: &'static str,
+        fs: gpui::Pixels,
+        own: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
         let t = theme::get();
+        // The text colour laid thinly: reads on glass whatever is behind it.
+        let veil = |alpha: f32| kyde_color::Color { a: alpha, ..t.text };
         // gpui only tracks hover on *identified* elements, so each row needs an `.id()` or the
         // `.hover(...)` style never applies (the tree rows that hover all carry an id).
         // The finder panel itself is `bg_mid`, so the hover shade must be lighter
         // (`bg_light`) to be visible — `bg_mid` on `bg_mid` shows nothing.
         let row_base = |i: usize, sel: bool| {
+            if own {
+                // A click is ⏎ on that row, carried out in the main window.
+                return div()
+                    .id(("finder-row", i))
+                    .cursor_pointer()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .flex_none()
+                    .h(px(OWN_ROW_H))
+                    .mx(px(8.0))
+                    .px_3()
+                    .rounded(px(10.0))
+                    .text_color(t.text)
+                    .when(sel, |d| d.bg(veil(0.12)))
+                    .when(!sel, |d| d.hover(move |s| s.bg(veil(0.06))))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _e, window, cx| this.finder_pick(i, window, cx)),
+                    );
+            }
             ui::picker::row(("finder-row", i), sel, t.bg_light)
                 .flex()
                 .flex_row()
@@ -60,16 +108,18 @@ impl Kyde {
                                 .text_color(name_color)
                                 .child(name),
                         )
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _e, window, cx| {
-                                this.open_file(pc.clone(), cx);
-                                this.mode = Mode::Browse;
-                                this.finder.open = false;
-                                window.focus(&this.focus_handle);
-                                cx.notify();
-                            }),
-                        )
+                        .when(!own, |d| {
+                            d.on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _e, window, cx| {
+                                    this.open_file(pc.clone(), cx);
+                                    this.mode = Mode::Browse;
+                                    this.finder.open = false;
+                                    window.focus(&this.focus_handle);
+                                    cx.notify();
+                                }),
+                            )
+                        })
                         .into_any_element()
                 })
                 .collect(),
@@ -120,13 +170,15 @@ impl Kyde {
                                 .text_color(t.line_number)
                                 .child(loc),
                         )
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _e, window, cx| {
-                                this.finder.open = false;
-                                this.open_file_at_line(path.clone(), line, window, cx);
-                            }),
-                        )
+                        .when(!own, |d| {
+                            d.on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _e, window, cx| {
+                                    this.finder.open = false;
+                                    this.open_file_at_line(path.clone(), line, window, cx);
+                                }),
+                            )
+                        })
                         .into_any_element()
                 })
                 .collect(),
@@ -145,9 +197,9 @@ impl Kyde {
                         .map(|k| {
                             div()
                                 .px_2()
-                                .bg(t.bg_mid)
+                                .bg(if own { veil(0.12) } else { t.bg_mid })
                                 .rounded_md()
-                                .text_color(t.line_number)
+                                .text_color(if own { veil(0.6) } else { t.line_number })
                                 .child(SharedString::from(pretty_key(&k)))
                         });
                     row_base(row, sel)
@@ -159,12 +211,14 @@ impl Kyde {
                                 .child(SharedString::from(label)),
                         )
                         .children(shortcut)
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _e, window, cx| {
-                                this.run_palette(kind, window, cx);
-                            }),
-                        )
+                        .when(!own, |d| {
+                            d.on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _e, window, cx| {
+                                    this.run_palette(kind, window, cx);
+                                }),
+                            )
+                        })
                         .into_any_element()
                 })
                 .collect(),
@@ -190,16 +244,108 @@ impl Kyde {
                     row_base(row, sel)
                         .child(icon)
                         .child(SharedString::from(label))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _e, window, cx| {
-                                this.create_scratch(ext, window, cx);
-                            }),
-                        )
+                        .when(!own, |d| {
+                            d.on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _e, window, cx| {
+                                    this.create_scratch(ext, window, cx);
+                                }),
+                            )
+                        })
                         .into_any_element()
                 })
                 .collect(),
         };
+
+        if own {
+            // Content search: how many matches, under the query.
+            let status = (matches!(self.finder.mode, FinderMode::Content)
+                && !self.finder.query.read(cx).text().is_empty())
+            .then(|| {
+                let n = self.finder.content_results.len();
+                SharedString::from(if n == 0 {
+                    "No matches".to_string()
+                } else {
+                    format!("{n} match{}", if n == 1 { "" } else { "es" })
+                })
+            });
+            return div()
+                .key_context("FileFinder")
+                .on_action(cx.listener(Self::finder_up))
+                .on_action(cx.listener(Self::finder_down))
+                // ⏎ and ⎋ are carried out in the main window: this one is about to close, and
+                // isn't where a file opens or the keyboard goes back to.
+                .on_action(cx.listener(|this, _: &FinderConfirm, window, cx| {
+                    this.in_main_window(window, cx, |k, window, cx| {
+                        k.finder_confirm(&FinderConfirm, window, cx);
+                    });
+                }))
+                .on_action(cx.listener(|this, _: &FinderClose, window, cx| {
+                    this.in_main_window(window, cx, |k, window, cx| {
+                        k.finder_close(&FinderClose, window, cx);
+                    });
+                }))
+                .w_full()
+                .h(px(self.finder_own_height(cx)))
+                .flex()
+                .flex_col()
+                .rounded(px(OWN_RADIUS))
+                .overflow_hidden()
+                .font_family(ui)
+                .text_size(fs + px(1.0))
+                .text_color(t.text)
+                .child(
+                    div()
+                        .flex_none()
+                        .h(px(OWN_HEAD_H))
+                        .mx_4()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_3()
+                        .child(
+                            svg()
+                                .path("icons/search.svg")
+                                .size(px(20.0))
+                                .flex_none()
+                                .text_color(veil(0.5)),
+                        )
+                        .child(div().flex_1().min_w_0().child(self.finder.query.clone())),
+                )
+                .when_some(status, |d, label| {
+                    d.child(
+                        div()
+                            .flex_none()
+                            .h(px(OWN_STATUS_H))
+                            .mx_4()
+                            .flex()
+                            .items_center()
+                            .border_t_1()
+                            .border_color(veil(0.1))
+                            .text_color(veil(0.5))
+                            .child(label),
+                    )
+                })
+                .when(!rows.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .id("finder-results")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .flex()
+                            .flex_col()
+                            .py_2()
+                            .gap(px(2.0))
+                            .border_t_1()
+                            .border_color(veil(0.1))
+                            .children(rows),
+                    )
+                })
+                // A click on the panel isn't a click away from it.
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .into_any_element();
+        }
 
         let modal = div()
             .key_context("FileFinder")
@@ -273,6 +419,64 @@ impl Kyde {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
 
         overlay(cx, true).child(modal).into_any_element()
+    }
+
+    /// How tall the finder's own-window panel is: its fixed parts added up, to the most it
+    /// grows to. The glass behind it is given the same height.
+    fn finder_own_height(&self, cx: &App) -> f32 {
+        let n = match self.finder.mode {
+            FinderMode::Files => self.finder.results.len(),
+            FinderMode::Content => self.finder.content_results.len(),
+            FinderMode::Actions | FinderMode::Scratch => self.finder.action_results.len(),
+        };
+        let status = if matches!(self.finder.mode, FinderMode::Content)
+            && !self.finder.query.read(cx).text().is_empty()
+        {
+            OWN_STATUS_H
+        } else {
+            0.0
+        };
+        // Rows, the 2px between them, the list's padding and its hairline.
+        #[allow(clippy::cast_precision_loss)] // a row count
+        let list = if n == 0 {
+            0.0
+        } else {
+            n as f32 * (OWN_ROW_H + 2.0) - 2.0 + 16.0 + 1.0
+        };
+        #[cfg(target_os = "macos")]
+        let most = OWN_MAX_H;
+        #[cfg(not(target_os = "macos"))]
+        let most = f32::MAX;
+        (OWN_HEAD_H + status + list).min(most)
+    }
+
+    /// A row clicked in the finder's own window: ⏎ on that row.
+    fn finder_pick(&mut self, row: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.finder.selected = row;
+        self.in_main_window(window, cx, |k, window, cx| {
+            k.finder_confirm(&FinderConfirm, window, cx);
+        });
+    }
+
+    /// Run `f` in the main window. From any other of Kyde's windows that takes a hop (it runs
+    /// once this event is over); in the main window, or with none known, it runs now.
+    pub(crate) fn in_main_window(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        match self.main_window {
+            Some(main) if main != window.window_handle() => {
+                let this = cx.entity();
+                cx.defer(move |cx| {
+                    let _ = main.update(cx, |_, window, cx| {
+                        this.update(cx, |k, cx| f(k, window, cx));
+                    });
+                });
+            }
+            _ => f(self, window, cx),
+        }
     }
 
     // ── finder ────────────────────────────────────────────────────
@@ -704,5 +908,170 @@ impl Kyde {
                 }
             }
         }
+    }
+}
+
+// ── macOS: the finder in a window of its own, on glass ──────────────────────────────────
+//
+// A panel drawn inside the main window can't be glass: what's behind it is the same layer.
+// So on macOS the finder (Go to File, Find in Files, Actions, the scratch-language picker) is
+// a small borderless window over the main one, with the system's Liquid Glass behind it
+// (`platform::glass::install_panel`) — what Spotlight is. It closes when it stops being the
+// active window, and everything picked in it is carried out in the main window
+// (`Kyde::in_main_window`).
+
+/// Whether opening the finder's own window failed once this run: it is an overlay from then.
+#[cfg(target_os = "macos")]
+static OWN_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(target_os = "macos")]
+impl Kyde {
+    /// Whether the finder gets its own window: on a macOS with Liquid Glass. Tests and
+    /// screenshot runs keep the overlay, which they drive and photograph in the main window
+    /// (a run can ask for the window with `KYDE_SHOT_OWN_FINDER`).
+    pub(crate) fn finder_has_own_window(&self) -> bool {
+        !cfg!(test)
+            && (std::env::var_os("KYDE_SHOT").is_none()
+                || std::env::var_os("KYDE_SHOT_OWN_FINDER").is_some())
+            && platform::glass::has_glass()
+            && !OWN_FAILED.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Open the finder's window if it isn't open (or opening): centred over the main window,
+    /// a little below its top, with the query focused.
+    pub(crate) fn ensure_finder_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.finder.own_window {
+            return;
+        }
+        self.finder.own_window = true;
+        let main = window.bounds();
+        let size = gpui::size(px(OWN_W), px(OWN_MAX_H));
+        let bounds = Bounds {
+            origin: gpui::point(
+                main.origin.x + (main.size.width - size.width) / 2.0,
+                main.origin.y + main.size.height * 0.16,
+            ),
+            size,
+        };
+        let display = window.display(cx).map(|d| d.id());
+        let kyde = cx.entity();
+        cx.spawn(async move |this, cx| {
+            let opened = cx.update(|cx| {
+                cx.open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(bounds)),
+                        titlebar: None,
+                        focus: true,
+                        show: true,
+                        kind: gpui::WindowKind::PopUp,
+                        is_movable: false,
+                        is_resizable: false,
+                        is_minimizable: false,
+                        display_id: display,
+                        window_background: gpui::WindowBackgroundAppearance::Transparent,
+                        app_id: Some(APP_ID.into()),
+                        ..Default::default()
+                    },
+                    {
+                        let kyde = kyde.clone();
+                        move |window, cx| cx.new(|cx| FinderWindow::new(kyde.clone(), window, cx))
+                    },
+                )
+            });
+            let ok = match opened {
+                Ok(Ok(handle)) => handle
+                    .update(cx, |view, window, cx| {
+                        platform::glass::install_panel(window, OWN_RADIUS);
+                        let query = view
+                            .kyde
+                            .read(cx)
+                            .finder
+                            .query
+                            .read(cx)
+                            .focus_handle
+                            .clone();
+                        window.focus(&query);
+                        cx.activate(true);
+                    })
+                    .is_ok(),
+                _ => false,
+            };
+            if !ok {
+                // No window: the finder is the overlay it is everywhere else.
+                OWN_FAILED.store(true, std::sync::atomic::Ordering::Relaxed);
+                let _ = this.update(cx, |k, cx| {
+                    k.finder.own_window = false;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+}
+
+/// The finder's own window (macOS): the panel, laid out by `Kyde::finder_view`, on glass sized
+/// to it. It follows the finder's state: gone as soon as the finder is closed.
+#[cfg(target_os = "macos")]
+pub(crate) struct FinderWindow {
+    kyde: Entity<Kyde>,
+    _subs: [gpui::Subscription; 2],
+}
+
+#[cfg(target_os = "macos")]
+impl FinderWindow {
+    fn new(kyde: Entity<Kyde>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let follow = cx.observe(&kyde, |_, _, cx| cx.notify());
+        // Clicking anywhere else — the main window, another app — closes it, as a click on the
+        // overlay's backdrop does.
+        let away = cx.observe_window_activation(window, |this, window, cx| {
+            if !window.is_window_active() {
+                this.kyde.update(cx, |k, cx| {
+                    if k.finder.open {
+                        k.finder.open = false;
+                        cx.notify();
+                    }
+                });
+            }
+        });
+        Self {
+            kyde,
+            _subs: [follow, away],
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Render for FinderWindow {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        platform::glass::set_window_dark(window, chrome::theme_dark());
+        let kyde = self.kyde.clone();
+        if !kyde.read(cx).finder.open {
+            // Closed (a pick, ⎋, a click away): this window goes with it.
+            kyde.update(cx, |k, _| k.finder.own_window = false);
+            platform::glass::set_panel_height(0.0);
+            window.defer(cx, |window, _| window.remove_window());
+            return div().into_any_element();
+        }
+        let ui = theme::font::ui_family();
+        let fs = px(theme::get().ui_font_size);
+        let (panel, height) = kyde.update(cx, |k, kcx| {
+            (k.finder_view(ui, fs, true, kcx), k.finder_own_height(kcx))
+        });
+        // The glass is exactly as tall as the panel drawn over it; the rest of the window is
+        // empty, and a click there is a click away.
+        platform::glass::set_panel_height(height);
+        div()
+            .size_full()
+            .on_mouse_down(MouseButton::Left, {
+                let kyde = kyde.clone();
+                move |_, _, cx| {
+                    kyde.update(cx, |k, cx| {
+                        k.finder.open = false;
+                        cx.notify();
+                    });
+                }
+            })
+            .child(panel)
+            .into_any_element()
     }
 }

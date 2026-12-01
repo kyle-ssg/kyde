@@ -180,6 +180,7 @@ objc2-app-kit = { workspace = true, features = [
     "NSPasteboardItem",
     "NSGraphics",
     "NSView",
+    "NSGlassEffectView",
     "NSSplitView",
     "NSSplitViewController",
     "NSSplitViewItem",

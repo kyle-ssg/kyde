@@ -17,8 +17,8 @@ use objc2::rc::Retained;
 use objc2::MainThreadMarker;
 use objc2_app_kit::{
     NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
-    NSAutoresizingMaskOptions, NSColor, NSSplitViewController, NSSplitViewItem, NSView,
-    NSViewController, NSWindowOrderingMode,
+    NSAutoresizingMaskOptions, NSColor, NSGlassEffectView, NSSplitViewController, NSSplitViewItem,
+    NSView, NSViewController, NSWindowOrderingMode,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::cell::{Cell, RefCell};
@@ -164,5 +164,78 @@ pub(crate) fn set_side_width(width: f32) {
             side.item.setCollapsed(false);
         }
         WIDTH.set(width);
+    });
+}
+
+// ── A glass panel: the finder's own window ──────────────────────────────────────────────
+
+thread_local! {
+    /// The glass behind the finder's window (one such window at a time).
+    static PANEL: RefCell<Option<Retained<NSGlassEffectView>>> = const { RefCell::new(None) };
+}
+
+/// Whether this macOS has Liquid Glass (26 and later).
+pub(crate) fn has_glass() -> bool {
+    objc2::runtime::AnyClass::get(c"NSGlassEffectView").is_some()
+}
+
+/// Back a borderless, see-through window (the finder's) with a Liquid Glass panel under
+/// gpui's view, its corners rounded to `radius`. The panel starts as tall as the window;
+/// [`set_panel_height`] fits it to what's drawn, keeping its top edge at the window's.
+pub(crate) fn install_panel(window: &gpui::Window, radius: f32) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    if !has_glass() {
+        return;
+    }
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return;
+    };
+    let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
+        return;
+    };
+    // SAFETY: the handle is gpui's own live `NSView` for this window, which outlives this
+    // call, and views are only touched on the main thread (`mtm` proves we're on it).
+    let view: &NSView = unsafe { appkit.ns_view.cast::<NSView>().as_ref() };
+    // SAFETY: reading the superview of a live view on the main thread.
+    let Some(content) = (unsafe { view.superview() }) else {
+        return;
+    };
+    if let Some(ns_window) = view.window() {
+        // Only the glass is there to see; the window casts its shadow.
+        ns_window.setOpaque(false);
+        ns_window.setBackgroundColor(Some(&NSColor::clearColor()));
+        ns_window.setHasShadow(true);
+    }
+    let glass = NSGlassEffectView::initWithFrame(mtm.alloc(), content.bounds());
+    glass.setCornerRadius(f64::from(radius));
+    // As wide as the window, pinned to its top (the origin is bottom-left).
+    glass.setAutoresizingMask(
+        NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewMinYMargin,
+    );
+    content.addSubview_positioned_relativeTo(&glass, NSWindowOrderingMode::Below, None);
+    PANEL.with(|p| *p.borrow_mut() = Some(glass));
+}
+
+/// Make the finder's glass `height` tall, from the top of its window down (0 leaves none).
+pub(crate) fn set_panel_height(height: f32) {
+    PANEL.with(|p| {
+        let panel = p.borrow();
+        let Some(glass) = panel.as_ref() else {
+            return;
+        };
+        // SAFETY: reading the superview of a live view on the main thread (this thread-local
+        // only exists there).
+        let Some(content) = (unsafe { glass.superview() }) else {
+            return;
+        };
+        let mut frame = content.bounds();
+        let h = f64::from(height);
+        frame.origin.y = frame.size.height - h;
+        frame.size.height = h;
+        if glass.frame() != frame {
+            glass.setFrame(frame);
+        }
     });
 }

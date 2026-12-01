@@ -1322,6 +1322,9 @@ struct Finder {
     /// Bumped on every Find-in-Files keystroke; the debounced background `git grep` only
     /// applies its results when its captured generation still matches (drops stale searches).
     search_gen: u64,
+    /// macOS: the overlay's own window is open (or opening) — see `views::finder`.
+    #[cfg(target_os = "macos")]
+    own_window: bool,
 }
 
 impl Finder {
@@ -1349,6 +1352,8 @@ impl Finder {
             action_results: Vec::new(),
             selected: 0,
             search_gen: 0,
+            #[cfg(target_os = "macos")]
+            own_window: false,
         }
     }
 }
@@ -2889,6 +2894,9 @@ struct Kyde {
     menu_return_focus: Option<FocusHandle>,
     /// The main window's bounds, refreshed each frame in `impl Render for Kyde`.
     main_window_bounds: Option<gpui::WindowBounds>,
+    /// The main window itself, likewise: where a pick made in the Actions window (a window of
+    /// its own on macOS) is carried out.
+    main_window: Option<gpui::AnyWindowHandle>,
     /// The main window's title-bar state (client-side decorations off macOS), refreshed each
     /// frame in `impl Render for Kyde`.
     chrome: chrome::WindowChrome,

@@ -19,6 +19,7 @@ impl Render for Kyde {
         // modals are `ModalWindow`). The Diff modal opens at these bounds so it's as big as the
         // editor and lands over it.
         self.main_window_bounds = Some(window.window_bounds());
+        self.main_window = Some(window.window_handle());
         self.chrome.update(window);
 
         // Agents-only window: the Agents view is all there is, project or not.
@@ -603,7 +604,17 @@ impl Render for Kyde {
             root = root.child(self.render_name_prompt(ui, cx));
         }
         if self.finder.open {
-            root = root.child(self.render_finder(ui, fs, cx));
+            // macOS: the finder is a window of its own, on real glass.
+            #[cfg(target_os = "macos")]
+            let own = self.finder_has_own_window();
+            #[cfg(not(target_os = "macos"))]
+            let own = false;
+            if own {
+                #[cfg(target_os = "macos")]
+                self.ensure_finder_window(window, cx);
+            } else {
+                root = root.child(self.render_finder(ui, fs, cx));
+            }
         }
         // First visit to the Agents view → its setup overlay (after the keymap picker).
         if self.mode == Mode::Agents && !self.agents.cfg.setup_done && !self.onboarding.open {
