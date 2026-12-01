@@ -31,6 +31,10 @@ pub(crate) const WORKING_STALE: Duration = Duration::from_secs(10);
 /// You typed after a permission prompt and it's been this quiet since: you answered it
 /// (Esc at a prompt reports nothing either).
 pub(crate) const ANSWERED_STALE: Duration = Duration::from_secs(2);
+/// You typed after a permission prompt and it's still printing this long after your last key
+/// — more than that key's echo: you approved it and the command is running (Claude reports
+/// nothing between your answer and the command's end, however long it runs).
+pub(crate) const ANSWERED_ECHO: Duration = Duration::from_secs(1);
 
 /// What a tab's agent last reported through the Claude Code hook.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -672,13 +676,18 @@ impl AgentState {
         };
         match &s.hook {
             None => Self::of(s.last_output, s.unseen, now),
-            Some((Hook::Blocked(_), at)) => {
-                if s.last_input.is_some_and(|i| i > *at) && quiet(ANSWERED_STALE) {
-                    rest
-                } else {
-                    Self::Blocked
+            // Answering a prompt reports nothing, so what you typed since it asked decides.
+            Some((Hook::Blocked(_), at)) => match s.last_input.filter(|typed| typed > at) {
+                Some(_) if quiet(ANSWERED_STALE) => rest,
+                Some(typed)
+                    if s.last_output.is_some_and(|out| {
+                        out.saturating_duration_since(typed) >= ANSWERED_ECHO
+                    }) =>
+                {
+                    Self::Working
                 }
-            }
+                _ => Self::Blocked,
+            },
             Some((Hook::Working, _)) if !quiet(WORKING_STALE) => Self::Working,
             Some(_) => rest,
         }
@@ -757,13 +766,15 @@ pub(crate) struct Unwatched {
     pub background: bool,
     /// Since its last output.
     pub quiet: Duration,
+    /// Since something was last typed into it, when that was after its latest report.
+    pub typed: Option<Duration>,
     /// Since its host started.
     pub age: Duration,
 }
 
 /// Whether an agent nobody is watching still has something to finish — the only reason to
 /// keep it running once Kyde has quit (the next launch resumes its session either way). Not
-/// one waiting on you: nobody is there to answer.
+/// one waiting on you: nobody is there to answer — unless you did before you left.
 pub(crate) fn has_work(u: &Unwatched) -> bool {
     if !u.running {
         return false;
@@ -776,7 +787,12 @@ pub(crate) fn has_work(u: &Unwatched) -> bool {
         None => u.age < STARTUP_WAIT || u.quiet < BUSY_WINDOW,
         Some((Hook::Working, since)) => (*since).min(u.quiet) < UNWATCHED_STALE,
         Some((Hook::Done | Hook::Ready, since)) => u.background && *since < BACKGROUND_WAIT,
-        Some((Hook::Blocked(_), _)) => false,
+        // You answered its prompt: it printed on well past your last key, as in its dot
+        // (`ANSWERED_ECHO`), so the command you approved is running — held to a turn's
+        // patience from there.
+        Some((Hook::Blocked(_), _)) => u.typed.is_some_and(|typed| {
+            typed.saturating_sub(u.quiet) >= ANSWERED_ECHO && u.quiet < UNWATCHED_STALE
+        }),
         // Its agent quit: what runs now is a command of yours.
         Some((Hook::Ended, _)) => true,
     }
@@ -2531,6 +2547,7 @@ mod tests {
             hook: hook.map(|(h, since)| (h, secs(since))),
             background,
             quiet: secs(quiet),
+            typed: None,
             age: secs(3600),
         };
         // A turn under way — even one deep in a long, quiet command.
@@ -2546,6 +2563,18 @@ mod tests {
             false,
             0
         )));
+        // You approved its prompt before you left and the command runs on (it reports
+        // nothing until it ends) — not a key that got only its echo back, like Esc.
+        let asked = |typed: u64, quiet: u64| Unwatched {
+            typed: Some(secs(typed)),
+            ..agent(
+                Some((Hook::Blocked("Bash permission".into()), 60)),
+                false,
+                quiet,
+            )
+        };
+        assert!(has_work(&asked(40, 0)));
+        assert!(!has_work(&asked(40, 40)));
         // A finished turn waits for what it left running — but not for ever (a dev server).
         assert!(has_work(&agent(Some((Hook::Done, 600)), true, 600)));
         assert!(!has_work(&agent(Some((Hook::Done, 2 * 3600)), true, 600)));
@@ -2997,6 +3026,12 @@ mod tests {
         // …typing after it, then quiet, means you did (even if Claude reported nothing).
         s.last_input = Some(at(61));
         assert_eq!(AgentState::of_tab(&s, at(70)), AgentState::Idle);
+        // A key's own echo isn't an answer; output well after it is the approved command
+        // running, which reports nothing until it ends.
+        s.last_output = Some(at(61));
+        assert_eq!(AgentState::of_tab(&s, at(62)), AgentState::Blocked);
+        s.last_output = Some(at(69));
+        assert_eq!(AgentState::of_tab(&s, at(70)), AgentState::Working);
         // Its turn is over but its background agents work on: not done yet.
         s.hook = Some((Hook::Done, at(80)));
         s.background = true;
