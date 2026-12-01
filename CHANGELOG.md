@@ -45,6 +45,27 @@ See [RELEASING.md](RELEASING.md) for how releases are cut.
 * use the system command shell when opening the embedded terminal on Windows
 * **linux:** the AppImage starts on glibc 2.35 and newer (Ubuntu 22.04, Debian 12, Linux Mint 21), not only on 2.39+
 
+## [2.23.0](https://github.com/kyle-ssg/kyde/compare/kyde-v2.22.0...kyde-v2.23.0) (2026-12-01)
+
+
+### Features
+
+* **agents:** ⌘K clears a Claude tab's text, ⌘⌥K sends /clear ([#267](https://github.com/kyle-ssg/kyde/issues/267)) ([3fde14d](https://github.com/kyle-ssg/kyde/commit/3fde14de4ca353a809f8ffd4e16c35f2e05d5d32))
+
+
+### Bug Fixes
+
+* **agents:** a merged branch stays finished after main moves on ([#271](https://github.com/kyle-ssg/kyde/issues/271)) ([f8a9418](https://github.com/kyle-ssg/kyde/commit/f8a9418b7ca41b7131a0f28f6a696465aa7584a3))
+* **agents:** AI checks can't run tools or a shared temp folder's hooks ([#256](https://github.com/kyle-ssg/kyde/issues/256)) ([5017fc6](https://github.com/kyle-ssg/kyde/commit/5017fc67a868974ac43796a4f1c80dc197021cd2))
+* **agents:** an answered permission prompt shows working, not needs input ([#268](https://github.com/kyle-ssg/kyde/issues/268)) ([ca722c8](https://github.com/kyle-ssg/kyde/commit/ca722c8962e537186c8e70b65bd8afd905f3dcb1))
+* **agents:** keep the agents folder to yourself ([#258](https://github.com/kyle-ssg/kyde/issues/258)) ([a9f5a2b](https://github.com/kyle-ssg/kyde/commit/a9f5a2bdbb53cb43e02a880ab334fd12ae2425be))
+* **agents:** type a prompt only where an agent holds the terminal ([#257](https://github.com/kyle-ssg/kyde/issues/257)) ([bcd25c0](https://github.com/kyle-ssg/kyde/commit/bcd25c0e86f54a8d0b6a543ca89f6a9ea3a10ca9))
+* **browse:** copying a folder keeps its symlinks as links ([#261](https://github.com/kyle-ssg/kyde/issues/261)) ([804e4be](https://github.com/kyle-ssg/kyde/commit/804e4be3a7f2c20ab8c22e3a5315db524f215981))
+* **browse:** only ever read a project's regular files ([#262](https://github.com/kyle-ssg/kyde/issues/262)) ([a79e441](https://github.com/kyle-ssg/kyde/commit/a79e441b28c8821c5c1bceb7525cad6cbe95037e))
+* **instance:** never hand a launch to a socket somebody else owns ([#259](https://github.com/kyle-ssg/kyde/issues/259)) ([62e0af4](https://github.com/kyle-ssg/kyde/commit/62e0af4b20b4439c7a44f575da4da9cdc4b5c111))
+* **preview:** an image opens with the whole picture in view, and can be zoomed ([#270](https://github.com/kyle-ssg/kyde/issues/270)) ([d44551e](https://github.com/kyle-ssg/kyde/commit/d44551e7daa7911e2d643db2b5b1e15ed7091d30))
+* **preview:** refuse an image too big to decode before it's decoded ([#263](https://github.com/kyle-ssg/kyde/issues/263)) ([4b05464](https://github.com/kyle-ssg/kyde/commit/4b05464cc0c912d3ecb20e9abbcb6ff97d3d12ed))
+
 ## [2.22.0](https://github.com/kyle-ssg/kyde/compare/kyde-v2.21.1...kyde-v2.22.0) (2026-11-27)
 
 
