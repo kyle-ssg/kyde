@@ -45,6 +45,19 @@ See [RELEASING.md](RELEASING.md) for how releases are cut.
 * use the system command shell when opening the embedded terminal on Windows
 * **linux:** the AppImage starts on glibc 2.35 and newer (Ubuntu 22.04, Debian 12, Linux Mint 21), not only on 2.39+
 
+## [2.24.0](https://github.com/kyle-ssg/kyde/compare/kyde-v2.23.0...kyde-v2.24.0) (2026-12-01)
+
+
+### Features
+
+* **macos:** a native look — the system's sidebar, colours and font ([#275](https://github.com/kyle-ssg/kyde/issues/275)) ([ad9c94e](https://github.com/kyle-ssg/kyde/commit/ad9c94e9d17ce808fe66ac1f7e5996c3f22b2b2d))
+
+
+### Bug Fixes
+
+* **preview:** a tall image opens with the whole picture in view ([#274](https://github.com/kyle-ssg/kyde/issues/274)) ([cd1dbd0](https://github.com/kyle-ssg/kyde/commit/cd1dbd0de6be9b19d6ed6eb9b30f3610f56a4178))
+* **terminal:** ⌘-click takes a file path broken short of the edge whole ([#272](https://github.com/kyle-ssg/kyde/issues/272)) ([e1dc0b0](https://github.com/kyle-ssg/kyde/commit/e1dc0b0137efb4092009343ec8a471849a847cb2))
+
 ## [2.23.0](https://github.com/kyle-ssg/kyde/compare/kyde-v2.22.0...kyde-v2.23.0) (2026-12-01)
 
 
