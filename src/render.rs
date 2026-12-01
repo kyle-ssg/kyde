@@ -7,6 +7,10 @@ use super::*;
 
 impl Render for Kyde {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // macOS draws what's its own in this window (sidebar, traffic lights) to match the
+        // theme, light or dark.
+        #[cfg(target_os = "macos")]
+        platform::glass::set_window_dark(window, chrome::theme_dark());
         // Agent alerts sound / bounce for the tab on screen too while Kyde is in the back.
         self.agents.window_active = window.is_window_active();
         let ui = theme::font::ui_family();
@@ -15,6 +19,7 @@ impl Render for Kyde {
         // modals are `ModalWindow`). The Diff modal opens at these bounds so it's as big as the
         // editor and lands over it.
         self.main_window_bounds = Some(window.window_bounds());
+        self.main_window = Some(window.window_handle());
         self.chrome.update(window);
 
         // Agents-only window: the Agents view is all there is, project or not.
@@ -40,6 +45,9 @@ impl Render for Kyde {
             if self.context_menu.is_some() {
                 self.focus_menu_if_pending(None, window, cx);
             }
+            // No sidebar on the Projects views: no glass under one.
+            #[cfg(target_os = "macos")]
+            platform::glass::set_side_width(0.0);
             return self.render_projects(ui, fs, cx);
         }
         // A project is open → re-arm the landing auto-focus for next time it's shown.
@@ -102,6 +110,9 @@ impl Render for Kyde {
                         to: Mode,
                         cx: &mut Context<Self>| {
             let t = theme::get();
+            // The rail is part of the glass side: its fills are veils there.
+            let (on, over) = (chrome::side_selected(cx), chrome::side_hover(cx));
+            let glass = chrome::glass_on(cx);
             div()
                 .id(icon)
                 .size(px(38.0))
@@ -109,11 +120,15 @@ impl Render for Kyde {
                 .items_center()
                 .justify_center()
                 .rounded_md()
-                .when(active, |d| d.bg(t.bg_light))
-                .when(!active, |d| d.hover(|d| d.bg(t.bg_mid)))
+                .when(active, |d| d.bg(if glass { on } else { t.bg_light }))
+                .when(!active, |d| d.hover(move |d| d.bg(over)))
                 .cursor_pointer()
                 .tooltip(ui::tip(label))
-                .child(svg().path(icon).size(px(22.0)).text_color(if active {
+                // On the system sidebar an icon keeps one colour, as the system's own do: the
+                // active one is told by its fill alone.
+                .child(svg().path(icon).size(px(22.0)).text_color(if glass {
+                    chrome::side_icon(cx)
+                } else if active {
                     t.text
                 } else {
                     t.line_number
@@ -137,14 +152,38 @@ impl Render for Kyde {
         } else {
             (menu, None)
         };
+        // Over the glass frame the strip's content starts on the solid side: its glass part
+        // holds only the traffic lights, and drags the window.
+        let seam = self.glass_seam(only, cx);
+        // The native glass under the sidebar is exactly as wide as it.
+        #[cfg(target_os = "macos")]
+        platform::glass::set_side_width(seam.unwrap_or(0.0));
         let titlebar = div()
             .flex()
             .flex_row()
             .items_center()
             .h(px(40.0))
-            .pl(px(chrome::TITLE_INSET))
+            .map(|d| match seam {
+                Some(x) => {
+                    // A fixed basis: `drag_area` is a flex-1 filler, whose zero basis would
+                    // otherwise win over the width.
+                    // (No gap added: the row's own gap plus the project switcher's padding
+                    // already put its badge where the panel's content starts.)
+                    let w = px(x.max(chrome::TITLE_INSET));
+                    d.child(
+                        chrome::drag_area(client, &self.chrome.drag_armed)
+                            .flex_none()
+                            .flex_basis(w)
+                            .w(w),
+                    )
+                }
+                None => d.pl(px(chrome::TITLE_INSET)),
+            })
             .gap_2()
-            .bg(theme::get().titlebar_bg)
+            // Bare on the frame unless the theme gives the strip a colour of its own.
+            .when(theme::get().titlebar_bg != theme::get().frame_bg, |d| {
+                d.bg(theme::get().titlebar_bg)
+            })
             .children(menu_left)
             .children(self.render_menu_bar(cx))
             // What you're working on, right of the traffic lights: project › agent worktree,
@@ -172,12 +211,31 @@ impl Render for Kyde {
             .w(px(RAIL_W))
             // Fixed-width: never let a wide editor (many tabs) shrink the rail via flex.
             .flex_none()
-            .h_full()
+            // Full height — and, over the system sidebar, on down under the status bar's row
+            // (stretched by its row rather than sized, so the negative margin lengthens it).
+            .map(|d| match self.glass_side_drop(cx) {
+                drop if drop > 0.0 => d.mb(px(-drop)),
+                _ => d.h_full(),
+            })
             // Align the first button with the top of the island (same inset as `body`'s pt),
             // and a matching bottom inset so the bottom-pinned terminal toggle sits symmetric.
             .pt(px(theme::FRAME_GAP))
             .pb(px(theme::FRAME_GAP))
-            .bg(theme::get().frame_bg);
+            // On the glass side nothing else tells the rail from the panel beside it (off
+            // glass, the panel's island does): a hairline between them.
+            .when(chrome::glass_on(cx), |d| {
+                d.relative().child(
+                    div()
+                        .absolute()
+                        .top(px(theme::FRAME_GAP))
+                        .bottom(px(theme::FRAME_GAP))
+                        // On the rail's own edge: midway between its buttons and the panel's
+                        // content, which starts a gap inside the panel.
+                        .right(px(0.0))
+                        .w(px(1.0))
+                        .bg(chrome::side_rule(cx)),
+                )
+            });
         // Agents first — the view Kyde opens into (herdr-style spaces → worktrees → agent
         // tabs). A green badge marks an agent that finished while you were elsewhere.
         #[cfg(feature = "terminal")]
@@ -245,16 +303,28 @@ impl Render for Kyde {
                     .items_center()
                     .justify_center()
                     .rounded_md()
-                    .when(active, |d| d.bg(t.bg_light))
-                    .when(!active, |d| d.hover(|d| d.bg(t.bg_mid)))
+                    .when(active, |d| {
+                        d.bg(if chrome::glass_on(cx) {
+                            chrome::side_selected(cx)
+                        } else {
+                            t.bg_light
+                        })
+                    })
+                    .when(!active, |d| {
+                        let over = chrome::side_hover(cx);
+                        d.hover(move |d| d.bg(over))
+                    })
                     .cursor_pointer()
                     .tooltip(ui::tip(format!("Terminal  ({})", pretty_key("ctrl-`"))))
-                    .child(
-                        svg()
-                            .path("icons/terminal.svg")
-                            .size(px(22.0))
-                            .text_color(if active { t.text } else { t.line_number }),
-                    )
+                    .child(svg().path("icons/terminal.svg").size(px(22.0)).text_color(
+                        if chrome::glass_on(cx) {
+                            chrome::side_icon(cx)
+                        } else if active {
+                            t.text
+                        } else {
+                            t.line_number
+                        },
+                    ))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _e, window, cx| {
@@ -288,7 +358,6 @@ impl Render for Kyde {
             .pr(px(theme::FRAME_GAP))
             .pt(px(theme::FRAME_GAP))
             .pb(px(theme::FRAME_GAP))
-            .bg(theme::get().frame_bg)
             .child(inner);
 
         // Right column = body (fills) with the terminal panel docked at its bottom. Keeping
@@ -347,7 +416,7 @@ impl Render for Kyde {
             .flex()
             .flex_col()
             .size_full()
-            .bg(theme::get().frame_bg)
+            .bg(chrome::frame_fill(cx))
             // While dragging any divider, pin its resize cursor (row for vertical, col for
             // horizontal) across the whole window so it doesn't flicker as the pointer sweeps
             // over rows/editor.
@@ -457,12 +526,29 @@ impl Render for Kyde {
                     }
                 }),
             )
-            .child(titlebar)
+            // Over the glass frame, everything right of the side panel is one solid surface
+            // to the window's edges (first child: it sits under the title bar and panels).
+            .children(seam.map(|x| {
+                let t = theme::get();
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left(px(x))
+                    .right_0()
+                    // (No edge line: the system sidebar draws its own.)
+                    .bg(t.main_bg)
+            }))
+            // An Agents-only window's strip is empty: over glass it takes no row of its
+            // own (see the drag strip added after the main row).
+            .when(!(only && seam.is_some()), |d| d.child(titlebar))
             // Project tabs sit directly under the title bar, above all other UI — but only
-            // once more than one project is open.
-            .when(self.open_projects.len() > 1 && !only, |d| {
-                d.child(self.render_project_tabs(ui, cx))
-            })
+            // once more than one project is open. Not over the glass frame: there the title
+            // strip's project switcher is the one way to switch, and the side moves up.
+            .when(
+                self.open_projects.len() > 1 && !only && seam.is_none(),
+                |d| d.child(self.render_project_tabs(ui, cx)),
+            )
             // Update-available banner sits directly under the titlebar (only when behind).
             .when(self.self_update.available.is_some(), |d| {
                 d.child(self.render_update_banner(ui, cx))
@@ -473,7 +559,19 @@ impl Render for Kyde {
             .when(self.merge.in_progress.is_some(), |d| {
                 d.child(self.render_merge_banner(ui, cx))
             })
-            .child(main_row);
+            .child(main_row)
+            // ...and the glass corner above the sidebar, around the traffic lights, drags the
+            // window in its place.
+            .when_some(seam.filter(|_| only), |d, x| {
+                d.child(
+                    chrome::drag_area(client, &self.chrome.drag_armed)
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .w(px(x))
+                        .h(px(40.0)),
+                )
+            });
         let mut root = root
             // Git-op error + crash banners at the bottom (just above the status bar).
             .when(self.op_error.is_some(), |d| {
@@ -506,7 +604,17 @@ impl Render for Kyde {
             root = root.child(self.render_name_prompt(ui, cx));
         }
         if self.finder.open {
-            root = root.child(self.render_finder(ui, fs, cx));
+            // macOS: the finder is a window of its own, on real glass.
+            #[cfg(target_os = "macos")]
+            let own = self.finder_has_own_window();
+            #[cfg(not(target_os = "macos"))]
+            let own = false;
+            if own {
+                #[cfg(target_os = "macos")]
+                self.ensure_finder_window(window, cx);
+            } else {
+                root = root.child(self.render_finder(ui, fs, cx));
+            }
         }
         // First visit to the Agents view → its setup overlay (after the keymap picker).
         if self.mode == Mode::Agents && !self.agents.cfg.setup_done && !self.onboarding.open {
@@ -550,6 +658,72 @@ impl Render for Kyde {
 }
 
 impl Kyde {
+    /// How far the rail and a side panel reach below the main row: over the system sidebar,
+    /// under the status bar's row to the window's bottom (the bar itself keeps to the solid
+    /// side), so the sidebar isn't cut short by an empty strip. 0 elsewhere.
+    pub(crate) fn glass_side_drop(&self, cx: &App) -> f32 {
+        if chrome::glass_on(cx) && self.mode != Mode::Agents {
+            chrome::STATUS_BAR_H
+        } else {
+            0.0
+        }
+    }
+
+    /// The same for a side panel inside the body, which also takes back the body's bottom
+    /// gap: it has no island to float there, so its own padding is all that's under it —
+    /// the same space as beside it.
+    ///
+    /// And it runs down beside a docked terminal panel, which keeps to the solid side too.
+    pub(crate) fn glass_panel_drop(&self, cx: &App) -> f32 {
+        if !chrome::glass_on(cx) {
+            return 0.0;
+        }
+        match self.glass_side_drop(cx) + self.term_docked_h() {
+            below if below > 0.0 => below + theme::FRAME_GAP,
+            _ => 0.0,
+        }
+    }
+
+    /// Whether the terminal panel is up in the main window, and whether it fills the column.
+    fn term_shown(&self) -> (bool, bool) {
+        let shown = cfg!(feature = "terminal")
+            && self.term.panel.open
+            && self.repo_root.is_some()
+            && !self.agents_only();
+        (shown, shown && self.term.panel.maximized)
+    }
+
+    /// Height the terminal panel takes under the body when docked (0 when it isn't).
+    fn term_docked_h(&self) -> f32 {
+        // (Without the `terminal` feature there is no panel, and no height to it.)
+        #[cfg(feature = "terminal")]
+        if let (true, false) = self.term_shown() {
+            return self.term.height;
+        }
+        0.0
+    }
+
+    /// Where the window's glass left side ends and its solid content begins (x): the right
+    /// edge of the current view's side panel, or of the rail where there's none. `None`
+    /// without the glass frame.
+    pub(crate) fn glass_seam(&self, only: bool, cx: &App) -> Option<f32> {
+        if !chrome::glass_on(cx) {
+            return None;
+        }
+        // The rail's width includes the gap after it; an Agents-only window has no rail.
+        let left = if only { theme::FRAME_GAP } else { RAIL_W };
+        let panel = match self.mode {
+            // No side panel on screen: the full-screen diff, a maximized terminal.
+            _ if self.diff_view_open || self.term_shown().1 => None,
+            Mode::Agents if !self.agents.sidebar_hidden => Some(self.agents.sidebar_w),
+            Mode::Browse | Mode::Commit if !self.browse.tree_collapsed => {
+                Some(self.browse.tree_width)
+            }
+            _ => None,
+        };
+        Some(panel.map_or(left - theme::FRAME_GAP, |w| left + w))
+    }
+
     /// Width of the editor island = window − rail − body right-pad − (tree + divider, or the
     /// collapsed strip + gap). Used to size the browse editor and the markdown split.
     pub(crate) fn editor_island_w(&self, window: &Window) -> f32 {

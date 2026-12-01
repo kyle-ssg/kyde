@@ -24,6 +24,147 @@ use std::rc::Rc;
 /// the menu button.
 pub(crate) const TITLE_INSET: f32 = if cfg!(target_os = "macos") { 84.0 } else { 6.0 };
 
+/// Whether the theme is a dark one, by its frame: what Kyde tells macOS its windows are
+/// (`platform::glass::set_window_dark`), so the system sidebar, the traffic lights and the
+/// title bars are drawn light under a light theme whatever the system's own mode.
+pub(crate) fn theme_dark() -> bool {
+    let frame: gpui::Rgba = theme::get().frame_bg.into();
+    0.2126 * frame.r + 0.7152 * frame.g + 0.0722 * frame.b < 0.5
+}
+
+/// Whether the main window has the system sidebar under its left side: that side (title
+/// strip, rail, side panel) is then the system's, and the content right of it one solid
+/// surface that runs to the window's edges.
+pub(crate) fn glass_on(_cx: &gpui::App) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        platform::glass::active()
+    }
+    #[cfg(not(target_os = "macos"))]
+    false
+}
+
+/// The window frame's fill: `frame_bg`, or nothing over the system material — the glass side
+/// is then the material itself, exactly as a native sidebar shows it. Only a window's root
+/// paints it; the strips inside it (title bar, rail, status bar) sit on it bare.
+pub(crate) fn frame_fill(cx: &gpui::App) -> gpui::Rgba {
+    if glass_on(cx) {
+        gpui::rgba(0x0000_0000)
+    } else {
+        theme::get().frame_bg.into()
+    }
+}
+
+/// A selected row's fill in a side panel: over glass a veil of white, as a native sidebar's
+/// selection is (what's behind still tints it); else the theme's `selected_bg`.
+pub(crate) fn side_selected(cx: &gpui::App) -> kyde_color::Color {
+    if glass_on(cx) {
+        veil(0.135, 0.093)
+    } else {
+        theme::get().selected_bg
+    }
+}
+
+/// A hovered row's fill in a side panel: a fainter veil over glass, else `bg_mid`.
+pub(crate) fn side_hover(cx: &gpui::App) -> kyde_color::Color {
+    if glass_on(cx) {
+        veil(0.06, 0.045)
+    } else {
+        theme::get().bg_mid
+    }
+}
+
+/// A side panel's tree lines: over glass a veil that reads on any backdrop, else the dim grey
+/// drawn faintly.
+pub(crate) fn side_line(cx: &gpui::App) -> kyde_color::Color {
+    if glass_on(cx) {
+        veil(0.2, 0.15)
+    } else {
+        kyde_color::Color {
+            a: 0.6,
+            ..theme::get().line_number
+        }
+    }
+}
+
+/// A side panel's text: over the system sidebar pure white (dark) or pure black (light), as
+/// the system's own sidebar labels are there — stronger than its label colour elsewhere;
+/// else the theme's text.
+pub(crate) fn side_text(cx: &gpui::App) -> kyde_color::Color {
+    if glass_on(cx) {
+        veil(1.0, 1.0)
+    } else {
+        theme::get().text
+    }
+}
+
+/// An icon on the system sidebar that isn't a status: the grey the system's own monochrome
+/// sidebar icons are, whether or not its row is the active one.
+pub(crate) fn side_icon(_cx: &gpui::App) -> kyde_color::Color {
+    veil(0.66, 0.48)
+}
+
+/// A text field's or dropdown's look in a side panel: over the system sidebar a faint veil
+/// with a hairline edge (the solid content colour would punch a dark hole in it); else the
+/// panel look.
+pub(crate) fn side_field(cx: &gpui::App) -> ui::SelectLook {
+    if glass_on(cx) {
+        ui::SelectLook {
+            fill: veil(0.07, 0.05),
+            hover: veil(0.11, 0.08),
+            border: veil(0.1, 0.1),
+        }
+    } else {
+        ui::SelectLook::panel()
+    }
+}
+
+/// A hairline that parts two things on the glass side (the rail from the panel beside it):
+/// fainter than a tree line, about what the system's separator is.
+pub(crate) fn side_rule(_cx: &gpui::App) -> kyde_color::Color {
+    veil(0.1, 0.1)
+}
+
+/// A side panel's dimmest marks (an idle row's dot): brighter over glass than `line_number`,
+/// which was picked against the solid panel.
+pub(crate) fn side_dim(cx: &gpui::App) -> kyde_color::Color {
+    if glass_on(cx) {
+        veil(0.36, 0.43)
+    } else {
+        theme::get().line_number
+    }
+}
+
+/// A veil over the system sidebar: white at `dark` on a dark one, black at `light` on a light
+/// one. The strengths are measured off Finder's sidebar in each mode (its selected row, its
+/// monochrome icons, its section headers), at the same spot on screen.
+fn veil(dark: f32, light: f32) -> kyde_color::Color {
+    let (v, a) = if theme_dark() {
+        (1.0, dark)
+    } else {
+        (0.0, light)
+    };
+    kyde_color::Color {
+        r: v,
+        g: v,
+        b: v,
+        a,
+    }
+}
+
+/// A side panel's fill: its island colour, or nothing over the glass frame — the panel is
+/// then part of the window's one glass left side.
+pub(crate) fn side_fill(cx: &gpui::App) -> gpui::Rgba {
+    if glass_on(cx) {
+        gpui::rgba(0x0000_0000)
+    } else {
+        theme::get().panel_bg.into()
+    }
+}
+
+/// Height the status bar takes at the window's bottom: its row and the margin under it.
+pub(crate) const STATUS_BAR_H: f32 = 28.0 + 6.0;
+
 /// Height of a modal window's own title strip (client-side decorations only).
 pub(crate) const MODAL_STRIP_H: f32 = 34.0;
 

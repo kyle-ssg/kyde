@@ -11,7 +11,9 @@ use crate::nav::{
 };
 use crate::picker::{nav_down, nav_up};
 use gpui::prelude::*;
-use gpui::{deferred, div, px, relative, App, Context, FocusHandle, MouseButton, SharedString};
+use gpui::{
+    deferred, div, px, relative, svg, App, Context, FocusHandle, MouseButton, SharedString,
+};
 use kyde_theme as theme;
 use std::rc::Rc;
 
@@ -66,6 +68,51 @@ pub fn select<V: 'static>(
     on_open: impl Fn(&mut V, &mut Context<V>) + 'static,
     on_pick: impl Fn(&mut V, usize, &mut Context<V>) + 'static,
 ) -> gpui::AnyElement {
+    let look = SelectLook::panel();
+    select_on(
+        cx, id, width, options, selected, state, access, on_open, on_pick, look,
+    )
+}
+
+/// The colours of a [`select`]'s closed control.
+#[derive(Clone, Copy)]
+pub struct SelectLook {
+    /// Its fill.
+    pub fill: kyde_color::Color,
+    /// Its fill under the pointer.
+    pub hover: kyde_color::Color,
+    /// Its border.
+    pub border: kyde_color::Color,
+}
+
+impl SelectLook {
+    /// On a solid panel: the content surface, the theme's divider.
+    #[must_use]
+    pub fn panel() -> Self {
+        let t = theme::get();
+        Self {
+            fill: t.main_bg,
+            hover: t.bg_mid,
+            border: t.divider,
+        }
+    }
+}
+
+/// [`select`] with its control's colours given — for one that sits on something other than a
+/// solid panel.
+#[allow(clippy::too_many_arguments)]
+pub fn select_on<V: 'static>(
+    cx: &mut Context<V>,
+    id: &'static str,
+    width: f32,
+    options: &[&'static str],
+    selected: Option<usize>,
+    state: &SelectState,
+    access: fn(&mut V) -> &mut SelectState,
+    on_open: impl Fn(&mut V, &mut Context<V>) + 'static,
+    on_pick: impl Fn(&mut V, usize, &mut Context<V>) + 'static,
+    look: SelectLook,
+) -> gpui::AnyElement {
     let t = theme::get();
     let open = state.open;
     let label = selected
@@ -80,17 +127,30 @@ pub fn select<V: 'static>(
         .py_1p5()
         .rounded_md()
         .border_1()
-        .border_color(t.divider)
-        .bg(t.main_bg)
+        .border_color(look.border)
+        .bg(look.fill)
         .cursor_pointer()
         .text_color(t.text)
         .flex()
         .flex_row()
         .items_center()
         .justify_between()
-        .hover(|d| d.bg(t.bg_mid))
+        .hover(move |d| d.bg(look.hover))
         .child(SharedString::from(label))
-        .child(div().text_color(t.secondary_text).child("▾"))
+        // macOS: a drawn pop-up chevron, not a text glyph (the system font's are tiny).
+        .map(|d| {
+            if crate::MAC_LOOK {
+                d.child(
+                    svg()
+                        .path("icons/chevrons-up-down.svg")
+                        .size(px(12.0))
+                        .flex_none()
+                        .text_color(t.secondary_text),
+                )
+            } else {
+                d.child(div().text_color(t.secondary_text).child("▾"))
+            }
+        })
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, _e, window, cx| {
@@ -127,11 +187,20 @@ pub fn select<V: 'static>(
             let lit = state.hl.or(selected) == Some(i);
             div()
                 .id(SharedString::from(format!("{id}-opt-{i}")))
-                .px_3()
                 .py_1p5()
                 .cursor_pointer()
                 .text_color(t.text)
-                .when(lit, |d| d.bg(t.selected_bg))
+                // macOS: the accent in an inset pill, like a native menu's highlighted row.
+                .map(|d| {
+                    if crate::MAC_LOOK {
+                        d.mx_1()
+                            .px_2()
+                            .rounded_md()
+                            .when(lit, |d| d.bg(t.primary).text_color(t.primary_text))
+                    } else {
+                        d.px_3().when(lit, |d| d.bg(t.selected_bg))
+                    }
+                })
                 .child(SharedString::from(opt))
                 .on_hover(cx.listener(move |this, hovered: &bool, _w, cx| {
                     if *hovered {

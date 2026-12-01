@@ -4,6 +4,8 @@ pub(crate) mod alert;
 pub(crate) mod clipboard;
 #[cfg(target_os = "linux")]
 pub(crate) mod desktop;
+#[cfg(target_os = "macos")]
+pub(crate) mod glass;
 #[cfg(target_os = "linux")]
 pub(crate) mod input_method;
 #[cfg(unix)]
@@ -14,6 +16,8 @@ pub(crate) mod keyboard_layout;
 pub(crate) mod locale;
 pub(crate) mod scratch;
 pub(crate) mod shellcmd;
+#[cfg(target_os = "macos")]
+pub(crate) mod system_colors;
 #[cfg(all(unix, not(target_os = "macos")))]
 pub(crate) mod terminal_app;
 #[cfg(target_os = "linux")]

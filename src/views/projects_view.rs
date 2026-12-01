@@ -183,7 +183,6 @@ impl Kyde {
         fs: gpui::Pixels,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        let t = theme::get();
         const ART: &[&str] = &[
             "██╗  ██╗██╗   ██╗██████╗ ███████╗",
             "██║ ██╔╝╚██╗ ██╔╝██╔══██╗██╔════╝",
@@ -286,7 +285,7 @@ impl Kyde {
             .flex()
             .flex_col()
             .size_full()
-            .bg(t.frame_bg)
+            .bg(chrome::frame_fill(cx))
             .font_family(ui)
             .text_size(fs)
             // Draggable strip over the traffic lights (the window has a transparent titlebar);
@@ -476,11 +475,21 @@ impl Kyde {
                 .h(px(28.0))
                 .flex_none()
                 .max_w(px(220.0))
-                .rounded_md()
+                .map(|d| {
+                    if ui::MAC_LOOK {
+                        d.rounded_full()
+                    } else {
+                        d.rounded_md()
+                    }
+                })
                 .border_1()
                 .cursor_pointer()
                 .when(active, |d| {
-                    d.bg(gpui::rgba(0x3574F026)).border_color(t.primary)
+                    if ui::MAC_LOOK {
+                        d.bg(t.bg_light).border_color(gpui::rgba(0x00000000))
+                    } else {
+                        d.bg(gpui::rgba(0x3574F026)).border_color(t.primary)
+                    }
                 })
                 .when(!active, |d| {
                     d.border_color(gpui::rgba(0x00000000))
@@ -505,8 +514,11 @@ impl Kyde {
             .flex_none()
             .w_full()
             .px_2()
+            // Over the glass frame they start on the solid side, like the title strip.
+            .when_some(self.glass_seam(false, cx), |d, x| {
+                d.pl(px(x + theme::FRAME_GAP))
+            })
             .pb(px(theme::FRAME_GAP))
-            .bg(t.frame_bg)
             .font_family(ui)
             .text_size(px(t.ui_font_size))
             .children(tabs)

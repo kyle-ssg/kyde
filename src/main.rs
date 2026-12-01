@@ -1322,6 +1322,9 @@ struct Finder {
     /// Bumped on every Find-in-Files keystroke; the debounced background `git grep` only
     /// applies its results when its captured generation still matches (drops stale searches).
     search_gen: u64,
+    /// macOS: the overlay's own window is open (or opening) — see `views::finder`.
+    #[cfg(target_os = "macos")]
+    own_window: bool,
 }
 
 impl Finder {
@@ -1349,6 +1352,8 @@ impl Finder {
             action_results: Vec::new(),
             selected: 0,
             search_gen: 0,
+            #[cfg(target_os = "macos")]
+            own_window: false,
         }
     }
 }
@@ -2889,6 +2894,9 @@ struct Kyde {
     menu_return_focus: Option<FocusHandle>,
     /// The main window's bounds, refreshed each frame in `impl Render for Kyde`.
     main_window_bounds: Option<gpui::WindowBounds>,
+    /// The main window itself, likewise: where a pick made in the Actions window (a window of
+    /// its own on macOS) is carried out.
+    main_window: Option<gpui::AnyWindowHandle>,
     /// The main window's title-bar state (client-side decorations off macOS), refreshed each
     /// frame in `impl Render for Kyde`.
     chrome: chrome::WindowChrome,
@@ -3234,6 +3242,9 @@ impl Focusable for ModalWindow {
 
 impl Render for ModalWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Its title bar matches the theme, light or dark, like the main window's.
+        #[cfg(target_os = "macos")]
+        platform::glass::set_window_dark(window, chrome::theme_dark());
         let kyde = self.kyde.clone();
         let kind = self.kind;
         // A context menu opened in this window takes the keyboard (issue #81).
@@ -4944,6 +4955,9 @@ fn main() {
         // Dock right-click → "Recent Projects" submenu (refreshed on each open).
         cx.set_dock_menu(dock_menu(&Recents::load()));
 
+        theme::persist_moved_palette();
+        #[cfg(target_os = "macos")]
+        platform::system_colors::sync();
         let bounds = Bounds::centered(None, gpui::size(px(1280.0), px(820.0)), cx);
         // Blessed expect: opening the one main window can only fail on a fatal startup condition
         // (no display / GPU surface), where panicking with a clear message is the right call.
@@ -4962,6 +4976,10 @@ fn main() {
                     app_id: Some(APP_ID.into()),
                     // Client-side on Wayland, so GNOME's windows get a title bar at all.
                     window_decorations: chrome::requested_decorations(),
+                    // macOS: gpui's own layer is see-through, so the system sidebar under its
+                    // left side shows (`platform::glass`, which keeps the window itself opaque).
+                    #[cfg(target_os = "macos")]
+                    window_background: gpui::WindowBackgroundAppearance::Transparent,
                     ..Default::default()
                 },
                 {
@@ -4977,6 +4995,8 @@ fn main() {
             .update(cx, |view, window, cx| {
                 window.focus(&view.focus_handle(cx));
                 cx.activate(true);
+                #[cfg(target_os = "macos")]
+                platform::glass::install(window);
 
                 // Kyde opens into the Agents view, over the project it reopened or was given
                 // (a screenshot run drives its own view). A worktree named on the command line
@@ -5014,9 +5034,19 @@ fn main() {
                 // Fires on every activation change, so gate on becoming active.
                 cx.observe_window_activation(window, |this, window, cx| {
                     if window.is_window_active() {
+                        // The accent colour may have been changed in System Settings.
+                        #[cfg(target_os = "macos")]
+                        platform::system_colors::sync();
                         this.reload_external(cx);
                         this.recheck_update_if_stale(cx);
                     }
+                })
+                .detach();
+                // macOS: the system switched between light and dark (or its colours changed).
+                #[cfg(target_os = "macos")]
+                cx.observe_window_appearance(window, |_this, _window, cx| {
+                    platform::system_colors::sync();
+                    cx.notify();
                 })
                 .detach();
             })

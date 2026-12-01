@@ -601,20 +601,15 @@ impl Kyde {
                 let selected = hl.map_or(b == cur, |h| h == row_ix);
                 row_ix += 1;
                 let label: SharedString = b.clone().into();
-                ui::picker::row(
-                    SharedString::from(format!("hist-rev-{b}")),
-                    selected,
-                    t.bg_mid,
-                )
-                .px_2()
-                .py_1()
-                .text_color(t.text)
-                .child(label)
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _e, _w, cx| this.set_history_rev(b.clone(), cx)),
-                )
-                .into_any_element()
+                ui::picker::popup_row(SharedString::from(format!("hist-rev-{b}")), selected)
+                    .px_2()
+                    .py_1()
+                    .child(label)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _e, _w, cx| this.set_history_rev(b.clone(), cx)),
+                    )
+                    .into_any_element()
             };
             let section = |label: &'static str| {
                 div()
@@ -640,10 +635,12 @@ impl Kyde {
             .overflow_y_scroll()
             .min_w(px(260.0))
             .p_1()
-            .bg(t.panel_bg)
+            // macOS: the same panel a context menu has.
+            .bg(if ui::MAC_LOOK { t.bg_mid } else { t.panel_bg })
             .border_1()
             .border_color(t.divider)
             .rounded_md()
+            .when(ui::MAC_LOOK, gpui::Styled::shadow_lg)
             .font_family(ui)
             .text_size(px(t.ui_font_size))
             // Clicks inside the menu must not fall through to the backdrop (which closes).
@@ -1007,14 +1004,29 @@ impl Kyde {
         // Same caret column as the file trees (`ui::tree::item`): a triangle for folders, an
         // empty spacer for branches so their icons line up under the folder icons.
         let caret = |expanded: Option<bool>| {
-            div()
-                .w(px(16.0))
-                .flex_none()
-                .text_color(t.line_number)
-                .text_size(px(t.ui_font_size + 5.0))
-                .when_some(expanded, |d, open| {
-                    d.child(if open { "▾" } else { "▸" })
+            let caret = div().w(px(16.0)).flex_none();
+            if ui::MAC_LOOK {
+                // A drawn chevron, not a text glyph: the system font's arrows are tiny.
+                caret.flex().items_center().when_some(expanded, |d, open| {
+                    d.child(
+                        svg()
+                            .path(if open {
+                                "icons/chevron-down.svg"
+                            } else {
+                                "icons/chevron-right.svg"
+                            })
+                            .size(px(12.0))
+                            .text_color(t.line_number),
+                    )
                 })
+            } else {
+                caret
+                    .text_color(t.line_number)
+                    .text_size(px(t.ui_font_size + 5.0))
+                    .when_some(expanded, |d, open| {
+                        d.child(if open { "▾" } else { "▸" })
+                    })
+            }
         };
         let head = row(("hist-br-head", 0), rev == "HEAD", 0)
             .child(caret(None))

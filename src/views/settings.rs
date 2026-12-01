@@ -88,7 +88,10 @@ impl Kyde {
         let t = theme::get();
         let presets = theme::Theme::presets();
         let labels: Vec<&'static str> = presets.iter().map(|(l, _)| *l).collect();
-        let selected = presets.iter().position(|(_, p)| t.same_palette(p));
+        // The palette as chosen: a built-in one is drawn with the system's colours.
+        let selected = presets
+            .iter()
+            .position(|(_, p)| theme::chosen().same_palette(p));
         // Linux: Match desktop, after the presets.
         #[cfg(target_os = "linux")]
         let (labels, selected) = (

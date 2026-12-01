@@ -178,7 +178,26 @@ objc2-app-kit = { workspace = true, features = [
     "NSResponder",
     "NSPasteboard",
     "NSPasteboardItem",
+    "NSGraphics",
+    "NSView",
+    "NSGlassEffectView",
+    "NSSplitView",
+    "NSSplitViewController",
+    "NSSplitViewItem",
+    "NSViewController",
+    "NSWindow",
+    "NSAppearance",
+    "NSColor",
+    "NSColorSpace",
+    "block2",
+    "objc2-core-foundation",
 ] }
+# The system's semantic colours only resolve inside a drawing pass of an appearance, which
+# AppKit runs as a block (src/platform/system_colors.rs). Already in the tree for objc2.
+block2 = "0.6"
+# gpui's handle to its native view (already in the tree for gpui, at the same version): where
+# the sidebar material goes under the window's frame (src/platform/glass.rs).
+raw-window-handle = "0.6"
 
 # Linux-only crates, all already in the tree for gpui's X11 backend / image loading, at the
 # same versions:

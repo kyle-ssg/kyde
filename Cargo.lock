@@ -2997,6 +2997,7 @@ version = "2.23.0"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
+ "block2",
  "cosmic-text",
  "futures",
  "fuzzy-matcher",
@@ -3018,6 +3019,7 @@ dependencies = [
  "objc2",
  "objc2-app-kit",
  "objc2-foundation",
+ "raw-window-handle",
  "serde",
  "serde_json",
  "ttf-parser 0.25.1",

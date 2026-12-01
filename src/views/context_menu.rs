@@ -787,7 +787,7 @@ impl Kyde {
                         let header = menu_row(
                             SharedString::from(format!("menu-sub-{label}")),
                             lit || open,
-                            icon_slot(menu_icon(icon_label)),
+                            icon_slot(menu_icon(icon_label), lit || open),
                             label.clone(),
                             t.text,
                         )
@@ -796,7 +796,11 @@ impl Kyde {
                                 svg()
                                     .path("icons/chevron-right.svg")
                                     .size(px(14.0))
-                                    .text_color(t.line_number),
+                                    .text_color(if (lit || open) && ui::MAC_LOOK {
+                                        t.primary_text
+                                    } else {
+                                        t.line_number
+                                    }),
                             ),
                         )
                         // Hover opens it (stays until you pick an item / dismiss); click
@@ -924,8 +928,18 @@ impl Kyde {
                 dim,
                 run,
             } => {
+                // macOS: a ticked row ("✓ label") shows its tick in the icon column, so its
+                // label lines up with the rows around it.
+                let (ticked, label) = match label.strip_prefix("✓ ") {
+                    Some(rest) if ui::MAC_LOOK => (true, SharedString::from(rest.to_string())),
+                    _ => (false, label.clone()),
+                };
+                let label = &label;
                 let icon = match lead {
-                    MenuLead::Auto => icon_slot(menu_icon(label)).into_any_element(),
+                    MenuLead::Auto if ticked => {
+                        icon_slot(Some("icons/check.svg"), lit).into_any_element()
+                    }
+                    MenuLead::Auto => icon_slot(menu_icon(label), lit).into_any_element(),
                     MenuLead::File(p) => div()
                         .flex_none()
                         .child(badge_inner(file_badge(p), 0.0))
@@ -994,12 +1008,11 @@ impl Kyde {
                     .items_center()
                     .gap_2()
                     .w(px(420.0))
-                    .px_3()
                     .py_1()
                     .cursor(gpui::CursorStyle::Arrow)
                     .text_color(t.text)
-                    .when(lit, |d| d.bg(t.selected_bg))
-                    .child(icon_slot(current.then_some("icons/check.svg")))
+                    .map(|d| menu_lit(d, lit))
+                    .child(icon_slot(current.then_some("icons/check.svg"), lit))
                     .child(line)
                     .on_hover(cx.listener(move |this, hovered: &bool, _w, cx| {
                         if *hovered {
@@ -1037,15 +1050,32 @@ fn submenu_items(entries: &[MenuEntry], kind: Option<Submenu>) -> Option<&[MenuE
 }
 
 /// The fixed-width leading icon column (empty when the row has no icon, so labels align).
-fn icon_slot(icon: Option<&'static str>) -> gpui::Div {
+/// A menu row's side padding and its highlight when `lit`. On macOS the highlight is a
+/// native menu's: the accent with its own text colour, in an inset pill (a sidebar's
+/// selection is the neutral one). Elsewhere, the selection fill edge to edge.
+fn menu_lit<E: gpui::Styled + gpui::prelude::FluentBuilder>(row: E, lit: bool) -> E {
+    let t = theme::get();
+    if ui::MAC_LOOK {
+        row.mx_1()
+            .px_2()
+            .rounded_md()
+            .when(lit, |d| d.bg(t.primary).text_color(t.primary_text))
+    } else {
+        row.px_3().when(lit, |d| d.bg(t.selected_bg))
+    }
+}
+
+fn icon_slot(icon: Option<&'static str>, lit: bool) -> gpui::Div {
     let slot = div().flex_none().size(px(16.0)).flex().items_center();
+    let t = theme::get();
+    // (Only a macOS row changes its text colour when lit.)
+    let lit = lit && ui::MAC_LOOK;
     match icon {
-        Some(path) => slot.child(
-            svg()
-                .path(path)
-                .size(px(15.0))
-                .text_color(theme::get().secondary_text),
-        ),
+        Some(path) => slot.child(svg().path(path).size(px(15.0)).text_color(if lit {
+            t.primary_text
+        } else {
+            t.secondary_text
+        })),
         None => slot,
     }
 }
@@ -1058,7 +1088,6 @@ fn menu_row(
     label: SharedString,
     color: kyde_color::Color,
 ) -> gpui::Stateful<gpui::Div> {
-    let t = theme::get();
     div()
         .id(id.clone())
         .debug_selector(move || id.to_string())
@@ -1066,12 +1095,11 @@ fn menu_row(
         .flex_row()
         .items_center()
         .gap_2()
-        .px_3()
         .py_1()
         // Default arrow cursor over menu rows (don't inherit the editor's I-beam).
         .cursor(gpui::CursorStyle::Arrow)
         .text_color(color)
-        .when(lit, |d| d.bg(t.selected_bg))
+        .map(|d| menu_lit(d, lit))
         .child(icon)
         .child(div().flex_1().min_w_0().truncate().child(label))
 }

@@ -129,6 +129,8 @@ const AGENT_TAB_BRIEF: f32 = 80.0;
 const WT_LINE_X: f32 = ROW_PAD_X + CHEVRON_W + GAP + DOT / 2.0;
 /// …and its own dot starts a stub's length to the right.
 const WT_DOT_X: f32 = WT_LINE_X + 16.0;
+/// A worktree row's pill starts this far left of its dot — where the tree line's stub ends.
+const PILL_PAD: f32 = 8.0;
 /// How strongly a worktree row with no session open in it shows.
 const IDLE_ROW_OPACITY: f32 = 0.75;
 /// How far a group's projects sit in from its header.
@@ -1359,7 +1361,9 @@ impl Kyde {
                 },
             )
         };
-        let filter = ui::select(
+        // On the system sidebar the two controls are faint veils, not the dark content fill.
+        let field = chrome::side_field(cx);
+        let filter = ui::select_on(
             cx,
             "gh-filter",
             118.0,
@@ -1384,6 +1388,7 @@ impl Kyde {
                 let tab = this.agents.side_tab;
                 this.agents_refresh_gh(tab, false, cx);
             },
+            field,
         );
         // Narrowed to one project (a project row's jump): its name, click to show them all.
         let scope = self.agents.gh_scope.as_ref().map(|p| {
@@ -1450,8 +1455,8 @@ impl Kyde {
                     .py_1p5()
                     .rounded_md()
                     .border_1()
-                    .border_color(t.divider)
-                    .bg(t.main_bg)
+                    .border_color(field.border)
+                    .bg(field.fill)
                     .overflow_hidden()
                     .child(self.agents.gh_query.clone()),
             )
@@ -5605,7 +5610,17 @@ impl Kyde {
         };
         let tab_btn =
             |id: &'static str, label: &'static str, which: SideTab, cx: &mut Context<Self>| {
-                tab_pill(id, label, total(which), tab == which)
+                // On the glass side its fills are veils, not the solid chip.
+                let (fill, over, idle) = if chrome::glass_on(cx) {
+                    (
+                        chrome::side_selected(cx),
+                        chrome::side_hover(cx),
+                        chrome::side_dim(cx),
+                    )
+                } else {
+                    (t.bg_light, t.bg_mid, t.line_number)
+                };
+                ui::tab_pill_on(id, label, total(which), tab == which, fill, over, idle)
                     .flex_none()
                     .px_2()
                     .on_mouse_down(
@@ -5782,14 +5797,23 @@ impl Kyde {
             .flex_col()
             .w(px(self.agents.sidebar_w))
             .flex_none()
-            .h_full()
-            .bg(t.panel_bg)
+            // Over the system sidebar it runs down beside a docked terminal to the window's
+            // bottom (stretched by its row, so the negative margin lengthens it).
+            .map(|d| match self.glass_panel_drop(cx) {
+                drop if drop > 0.0 => d.mb(px(-drop)),
+                _ => d.h_full(),
+            })
+            .bg(chrome::side_fill(cx))
+            // An Agents-only window over glass has no title row: clear the traffic lights.
+            .when(self.agents_only() && chrome::glass_on(cx), |d| {
+                d.pt(px(40.0 - theme::FRAME_GAP))
+            })
             .rounded(px(theme::ISLAND_RADIUS))
             .overflow_hidden()
             .font_family(ui)
             // Compact, herdr-dense: the UI size — the same as the agent terminals beside it.
             .text_size(px(t.ui_font_size))
-            .text_color(t.text)
+            .text_color(chrome::side_text(cx))
             .child(header)
             .when(tab != SideTab::Code, |d| {
                 d.child(self.render_agents_gh_filters(cx))
@@ -5839,8 +5863,12 @@ impl Kyde {
                     .h(px(26.0))
                     .rounded_md()
                     .cursor_pointer()
-                    .hover(|d| d.bg(t.bg_mid))
-                    .when(open, |d| d.bg(t.bg_mid))
+                    // The same fills as the sidebar's tabs and rows.
+                    .hover({
+                        let over = chrome::side_hover(cx);
+                        move |d| d.bg(over)
+                    })
+                    .when(open, |d| d.bg(chrome::side_hover(cx)))
                     .child(
                         svg()
                             .path("icons/circle-plus.svg")
@@ -5995,7 +6023,7 @@ impl Kyde {
                         c.path.display()
                     )))
                     .rounded_md()
-                    .when(selected, |d| d.bg(theme::get().selected_bg))
+                    .when(selected, |d| d.bg(chrome::side_selected(cx)))
                     .cursor_pointer()
                     .on_mouse_down(
                         MouseButton::Left,
@@ -6004,7 +6032,12 @@ impl Kyde {
                             cx.notify();
                         }),
                     )
-                    .child(agents_pending_row(c.name.clone(), shown + k + 1 == n))
+                    .child(agents_pending_row(
+                        c.name.clone(),
+                        shown + k + 1 == n,
+                        chrome::side_line(cx),
+                        chrome::side_dim(cx),
+                    ))
                     .into_any_element(),
             );
         }
@@ -6099,7 +6132,10 @@ impl Kyde {
             .border_1()
             .border_color(gpui::transparent_black())
             .cursor_pointer()
-            .hover(|d| d.bg(t.bg_mid))
+            .hover({
+                let over = chrome::side_hover(cx);
+                move |d| d.bg(over)
+            })
             .when(lit, |d| d.bg(t.selected_bg).border_color(t.primary))
             // Drag a group to a new place (Code tab).
             .when(code, |d| {
@@ -6197,8 +6233,11 @@ impl Kyde {
             .rounded_md()
             .cursor_pointer()
             .text_color(t.line_number)
-            .hover(|d| d.bg(t.bg_mid).text_color(t.secondary_text))
-            .children(tree_connector(true))
+            .hover({
+                let over = chrome::side_hover(cx);
+                move |d| d.bg(over).text_color(t.secondary_text)
+            })
+            .children(tree_connector(true, chrome::side_line(cx)))
             .child(
                 title_line()
                     .child(
@@ -6490,8 +6529,11 @@ impl Kyde {
             .py(px(ROW_PAD_Y))
             .rounded_md()
             .cursor_pointer()
-            .when(selected, |d| d.bg(t.selected_bg))
-            .when(!selected, |d| d.hover(|d| d.bg(t.bg_mid)))
+            .when(selected, |d| d.bg(chrome::side_selected(cx)))
+            .when(!selected, |d| {
+                let over = chrome::side_hover(cx);
+                d.hover(move |d| d.bg(over))
+            })
             .on_hover(cx.listener(move |this, over: &bool, _w, cx| {
                 this.agents_hover_row(&key, *over, cx);
             }))
@@ -6499,7 +6541,7 @@ impl Kyde {
                 MouseButton::Left,
                 cx.listener(move |this, _e, _w, cx| on_select(this, cx)),
             )
-            .children(tree_connector(last))
+            .children(tree_connector(last, chrome::side_line(cx)))
             // Title over number · who · labels; the action centred beside both.
             .child(
                 div()
@@ -8110,7 +8152,11 @@ impl Kyde {
             .mt(px(2.0))
             .rounded_md()
             .cursor_pointer()
-            .hover(|d| d.bg(t.bg_mid))
+            // The same fill under the pointer as the sidebar's tabs and its other rows.
+            .hover({
+                let over = chrome::side_hover(cx);
+                move |d| d.bg(over)
+            })
             // Drag a project to a new place (Code tab, your own order).
             .when(draggable, |d| {
                 let item = DragItem::Space(space.path.clone());
@@ -8210,6 +8256,11 @@ impl Kyde {
         let fields = self.agents.cfg.row;
         let is_default = wt == space;
         let state = self.agents_state(wt);
+        // An idle row's dot, in the side panel's dim colour (brighter over glass).
+        let idle_dot = cx
+            .as_deref()
+            .filter(|_| state == AgentState::None)
+            .map(|cx| chrome::side_dim(cx));
         // "needs input" / "done", in the dot's colour.
         let status = (fields.status && !state.label().is_empty()).then(|| {
             div()
@@ -8253,7 +8304,7 @@ impl Kyde {
             .map(|d| d.debug_selector(|| format!("{ns}-{}", leaf_name(wt))));
         // One line: dot, title, then what needs saying (status, activity, CI, git).
         title_line()
-            .child(status_dot(state))
+            .child(status_dot(state).when_some(idle_dot, gpui::Styled::border_color))
             .when(is_default, |d| {
                 d.child(
                     svg()
@@ -8316,12 +8367,18 @@ impl Kyde {
                 .flex_1()
                 .min_w_0()
                 .truncate()
+                // macOS: the selected row reads like a system sidebar's, its title semibold.
+                .when(selected && ui::MAC_LOOK, |d| {
+                    d.font_weight(gpui::FontWeight::SEMIBOLD)
+                })
                 .child(title)
                 .into_any_element()
         };
-        // No session open in it: the row steps back, so the ones with agents stand out.
+        // No session open in it: the row steps back, so the ones with agents stand out — but
+        // never the selected one.
         let open = self.agents_has_tabs(wt);
-        let idle = cfg!(feature = "terminal") && !renaming && !open;
+        let stands_out = selected && ui::MAC_LOOK;
+        let idle = cfg!(feature = "terminal") && !renaming && !open && !stands_out;
         let lines = div()
             .flex()
             .flex_col()
@@ -8340,24 +8397,23 @@ impl Kyde {
             .as_ref()
             .is_some_and(|d| d.active && Some(&d.item) == drag_item.as_ref());
         let (hover_space, hover_wt) = (space.to_path_buf(), wt.to_path_buf());
-        ui::picker::row(("agents-wt", id), selected, t.bg_mid)
+        let pill = ui::picker::row(("agents-wt", id), selected, chrome::side_hover(cx))
+            .when(selected, |d| d.bg(chrome::side_selected(cx)))
             .debug_selector(|| format!("agents-wt-{}", leaf_name(wt)))
             .on_mouse_move(cx.listener(move |this, _e: &gpui::MouseMoveEvent, _w, cx| {
                 this.agents_drag_hover(&hover_space, Some(&hover_wt), cx);
             }))
             .when(dragged, |d| d.opacity(0.4))
-            .relative()
             .flex()
             .flex_row()
             .items_center()
             .gap_1()
-            .pl(px(WT_DOT_X))
+            .pl(px(PILL_PAD))
             .pr_2()
             .py(px(ROW_PAD_Y))
             .on_hover(cx.listener(move |this, over: &bool, _w, cx| {
                 this.agents_hover_row(&key, *over, cx);
             }))
-            .children(tree_connector(last))
             .child(lines)
             // Remove: only while hovered — it takes room then, so the badges shift left
             // rather than being covered. The default worktree (`main`) can't be removed: its
@@ -8416,7 +8472,23 @@ impl Kyde {
                 cx.listener(move |this, e: &gpui::MouseDownEvent, _w, cx| {
                     this.open_menu(e.position, MenuTarget::AgentRow(menu_wt.clone()), cx);
                 }),
-            )
+            );
+        let lines = tree_connector(last, chrome::side_line(cx));
+        if !ui::MAC_LOOK {
+            // The pill is the whole row, the tree lines inside it.
+            return pill
+                .relative()
+                .pl(px(WT_DOT_X))
+                .children(lines)
+                .into_any_element();
+        }
+        // macOS: the tree lines sit left of the pill, so a selected row's fill starts at its
+        // dot and never runs under them.
+        div()
+            .relative()
+            .pl(px(WT_DOT_X - PILL_PAD))
+            .children(lines)
+            .child(pill)
             .into_any_element()
     }
 
@@ -9115,16 +9187,25 @@ impl Kyde {
                     .h(px(22.0))
                     .pl_2()
                     .pr_1()
-                    .rounded_md()
-                    .border_1()
+                    // macOS: a borderless capsule, like every other tab. Elsewhere a rounded
+                    // rectangle, the active one with a faint border.
+                    .map(|d| {
+                        if ui::MAC_LOOK {
+                            d.rounded_full()
+                        } else {
+                            d.rounded_md().border_1()
+                        }
+                    })
                     .cursor_pointer()
                     .when(active, |d| {
-                        d.bg(t.bg_light).border_color(t.divider).text_color(t.text)
+                        d.bg(t.bg_light)
+                            .text_color(t.text)
+                            .when(!ui::MAC_LOOK, |d| d.border_color(t.divider))
                     })
                     .when(!active, |d| {
-                        d.border_color(gpui::rgba(0x0000_0000))
-                            .text_color(t.line_number)
+                        d.text_color(t.line_number)
                             .hover(|d| d.bg(t.bg_mid))
+                            .when(!ui::MAC_LOOK, |d| d.border_color(gpui::rgba(0x0000_0000)))
                     })
                     .child(status_dot(tab.shown))
                     // It continues a cloud session.
@@ -9390,7 +9471,15 @@ impl Kyde {
                         }),
                     ),
             )
-            .child(div().flex_1().min_w_0())
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .when(self.agents_only() && chrome::glass_on(cx), |d| {
+                        d.window_control_area(gpui::WindowControlArea::Drag)
+                    }),
+            )
             .child({
                 let open = self.agents.context_open;
                 ui::icon_btn("agents-context-toggle", 24.0)
@@ -9940,7 +10029,12 @@ impl Kyde {
 }
 
 /// The placeholder row of a worktree still being checked out (it has no tabs or actions yet).
-fn agents_pending_row(name: String, last: bool) -> gpui::AnyElement {
+fn agents_pending_row(
+    name: String,
+    last: bool,
+    line: kyde_color::Color,
+    dim: kyde_color::Color,
+) -> gpui::AnyElement {
     let t = theme::get();
     div()
         .relative()
@@ -9950,10 +10044,10 @@ fn agents_pending_row(name: String, last: bool) -> gpui::AnyElement {
         .pr_2()
         .py(px(ROW_PAD_Y))
         .text_color(t.line_number)
-        .children(tree_connector(last))
+        .children(tree_connector(last, line))
         .child(
             title_line()
-                .child(status_dot(AgentState::None))
+                .child(status_dot(AgentState::None).border_color(dim))
                 .child(div().flex_1().min_w_0().truncate().child(name))
                 .child(
                     div()
@@ -10252,8 +10346,7 @@ fn sub_line(text: SharedString, selected: bool) -> gpui::Div {
 /// The drawn tree lines of a worktree row: a vertical line under the space's dot (running on
 /// to the next row unless this is the `last`), and a stub across to this row's dot. Drawn,
 /// not `├─` glyphs, so two-line rows stay connected.
-fn tree_connector(last: bool) -> [gpui::Div; 2] {
-    let line = theme::get().line_number;
+fn tree_connector(last: bool, line: kyde_color::Color) -> [gpui::Div; 2] {
     let mid = ROW_PAD_Y + TITLE_H / 2.0;
     [
         div()
@@ -10264,16 +10357,17 @@ fn tree_connector(last: bool) -> [gpui::Div; 2] {
             .w(px(1.0))
             .when(last, |d| d.h(px(mid + 2.0)))
             .when(!last, |d| d.bottom(px(0.0)))
-            .bg(line)
-            .opacity(0.6),
+            .bg(line),
         div()
             .absolute()
             .left(px(WT_LINE_X))
             .top(px(mid))
-            .w(px(WT_DOT_X - WT_LINE_X - 4.0))
+            // It stops where a macOS row's pill starts; elsewhere just short of the dot.
+            .w(px(WT_DOT_X
+                - WT_LINE_X
+                - if ui::MAC_LOOK { PILL_PAD } else { 4.0 }))
             .h(px(1.0))
-            .bg(line)
-            .opacity(0.6),
+            .bg(line),
     ]
 }
 

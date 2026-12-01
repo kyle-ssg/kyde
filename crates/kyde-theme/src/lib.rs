@@ -23,6 +23,17 @@ const fn c(hex: u32) -> Rgba {
     }
 }
 
+/// `top` laid over the opaque `under` (plain alpha compositing) — opaque itself.
+fn over(top: Rgba, under: Rgba) -> Rgba {
+    let mix = |t: f32, u: f32| t * top.a + u * (1.0 - top.a);
+    Rgba {
+        r: mix(top.r, under.r),
+        g: mix(top.g, under.g),
+        b: mix(top.b, under.b),
+        a: 1.0,
+    }
+}
+
 /// All themeable colors, flat for easy hand-editing. Serialized as `"#RRGGBB"`.
 /// `Copy` (all fields are `Rgba`/`f32`) so `get()` can hand out cheap snapshots from behind
 /// the `RwLock` without lifetime juggling.
@@ -48,8 +59,8 @@ pub struct Theme {
     #[serde(with = "hex")]
     pub divider: Rgba,
     /// Native title strip behind the macOS traffic lights. Distinct from `frame_bg` so a
-    /// light theme can give the (system-drawn) inactive traffic lights a grey backing —
-    /// the app can't force the window's `NSAppearance`, so on a near-white strip they wash out.
+    /// light theme can give the (system-drawn) inactive traffic lights a grey backing where
+    /// the window's appearance is the system's and not the theme's.
     #[serde(with = "hex")]
     pub titlebar_bg: Rgba,
 
@@ -238,7 +249,13 @@ const CVD_DARK_TR: Cvd = Cvd {
     added: 0x4FB84F,
     modified: 0xFF8FB5,
     deleted: 0x8A8F98,
-    conflict: 0xC81C1C,
+    // Bright enough to hold 3:1 on macOS's lighter `main_bg`; the classic palette's own red
+    // elsewhere.
+    conflict: if cfg!(target_os = "macos") {
+        0xD42222
+    } else {
+        0xC81C1C
+    },
     ins_bg: 0x1C3A1C,
     del_bg: 0x33363B,
     mod_bg: 0x4A2230,
@@ -306,7 +323,21 @@ fn apply_cvd(base: Theme, a: Cvd) -> Theme {
 }
 
 impl Default for Theme {
+    /// **Kyde Dark**: on macOS the palette tuned to its dark windows, elsewhere the one Kyde
+    /// has always had.
     fn default() -> Self {
+        if cfg!(target_os = "macos") {
+            Self::mac_dark()
+        } else {
+            Self::classic_dark()
+        }
+    }
+}
+
+impl Theme {
+    /// Kyde Dark as it has always been, and still is off macOS: the darker, bluer IDE palette.
+    /// It differs from [`Theme::mac_dark`] in its surfaces, text, selection and accent only.
+    fn classic_dark() -> Self {
         Self {
             frame_bg: c(0x262729),
             main_bg: c(0x191A1C),
@@ -314,17 +345,47 @@ impl Default for Theme {
             bg_mid: c(0x26282B),
             bg_light: c(0x323438),
             divider: c(0x26272B),
-            titlebar_bg: c(0x262729), // = frame_bg (no visual change in dark)
-
+            titlebar_bg: c(0x262729),
             text: c(0xD1D3D9),
             secondary_text: c(0xD1D3D9),
             line_number: c(0x4B5059),
-
             caret: c(0xCED0D6),
             caret_row: c(0x1F2023),
             selected_bg: c(0x2E436E),
-
             primary: c(0x3574F0),
+            diff_separator_bg: c(0x2B2D30),
+            syn_identifier: c(0xD1D3D9),
+            syn_operator: c(0xD1D3D9),
+            ..Self::mac_dark()
+        }
+    }
+
+    /// Kyde Dark on macOS (where a built-in palette is mostly drawn with the system's own
+    /// colours anyway — this is what's under them, and what a screenshot run shows).
+    fn mac_dark() -> Self {
+        Self {
+            // Surfaces and text sit on the neutrals of a native macOS dark-mode window (its
+            // toolbar, content, control fill, separator and label greys), so Kyde reads as
+            // one of the system's own windows rather than a bluer, darker IDE.
+            frame_bg: c(0x28282B),
+            main_bg: c(0x212124),
+            panel_bg: c(0x212124),
+            bg_mid: c(0x2E2E31),
+            bg_light: c(0x38383B),
+            divider: c(0x323235),
+            titlebar_bg: c(0x28282B), // = frame_bg (no visual change in dark)
+
+            text: c(0xDFDFE0),
+            secondary_text: c(0xDFDFE0),
+            line_number: c(0x808084),
+
+            caret: c(0xDFDFE0),
+            caret_row: c(0x27272A),
+            // A grey selected row, like a native sidebar's; the accent is macOS's dark-mode
+            // system blue.
+            selected_bg: c(0x3A3A3E),
+
+            primary: c(0x0A84FF),
             primary_text: c(0xFFFFFF),
 
             status_added: c(0x73BD79),
@@ -343,7 +404,7 @@ impl Default for Theme {
             // Muted red tuned to the same weight as the green/blue hunk tints, so an
             // unresolved merge conflict reads as "needs attention" without shouting.
             diff_conflict_bg: c(0x4D2F2E),
-            diff_separator_bg: c(0x2B2D30),
+            diff_separator_bg: c(0x2C2C2F),
             // A deeper blue than the modified-line tint (#385570) so the exact changed
             // words read as emphasis — same on both sides.
             diff_word_old_bg: c(0x1A4269),
@@ -358,8 +419,8 @@ impl Default for Theme {
             syn_function: c(0x56A8F5),
             syn_field: c(0xC77DBB),
             syn_constant: c(0xC77DBB),
-            syn_identifier: c(0xD1D3D9),
-            syn_operator: c(0xD1D3D9),
+            syn_identifier: c(0xDFDFE0),
+            syn_operator: c(0xDFDFE0),
             // Squiggle red — hotter than status_conflict so a parse error reads as
             // "broken", not merely "conflicted".
             syn_error: c(0xF75464),
@@ -483,6 +544,90 @@ impl Theme {
         ]
     }
 
+    /// This palette with the system's colours in place of its surfaces, text, separators and
+    /// accent — and, for Kyde Dark, its git-status colours, which follow the system's green /
+    /// blue / red / orange (softened towards the label colour) so a badge sits with the
+    /// system's own icons. (Kyde Light
+    /// keeps its darker ones: status colours tint file names, and the system's are too pale
+    /// to read as text on white. The colour-vision presets keep theirs, tuned to stay apart.)
+    /// Diff tints and syntax have no system counterpart and stay the palette's own. The system's translucent colours are laid over the content surface,
+    /// and the in-between fills (hover, pressed, current line) are the label colour laid thinly
+    /// over it, as the system's own fills are.
+    #[must_use]
+    pub fn with_system(self, s: &SystemColors) -> Theme {
+        let on = |c: Rgba| over(c, s.content);
+        let wash = |alpha: f32| {
+            over(
+                Rgba {
+                    a: alpha,
+                    ..s.label
+                },
+                s.content,
+            )
+        };
+        let text = on(s.label);
+        // (A little stronger on a light surface, where the same strength reads fainter.)
+        let light = 0.2126 * s.content.r + 0.7152 * s.content.g + 0.0722 * s.content.b > 0.5;
+        let dim = if light { 0.52 } else { 0.45 };
+        // A palette whose secondary text is its text (Kyde Dark) keeps them the same.
+        let secondary_is_text = hex::of(self.secondary_text) == hex::of(self.text);
+        // Identifiers and operators are plain text in every built-in palette.
+        let plain = |c: Rgba| {
+            if hex::of(c) == hex::of(self.text) {
+                text
+            } else {
+                c
+            }
+        };
+        // Kyde Dark's own status colours, and nobody else's.
+        let dark_status = hex::of(self.status_added) == hex::of(Theme::default().status_added)
+            && hex::of(self.status_modified) == hex::of(Theme::default().status_modified);
+        // A third of the way to the label colour: the system keeps its pure colours for
+        // icons, and a status colour is also a file name's text, where pure blue on a dark
+        // surface is harsh.
+        let status = |system: Rgba, own: Rgba| {
+            if dark_status {
+                over(Rgba { a: 0.3, ..s.label }, system)
+            } else {
+                own
+            }
+        };
+        Theme {
+            status_added: status(s.green, self.status_added),
+            status_untracked: status(s.green, self.status_untracked),
+            status_modified: status(s.blue, self.status_modified),
+            status_conflict: status(s.red, self.status_conflict),
+            status_pending: status(s.orange, self.status_pending),
+            frame_bg: s.window,
+            titlebar_bg: s.window,
+            main_bg: s.content,
+            panel_bg: s.content,
+            bg_mid: wash(0.06),
+            bg_light: wash(0.11),
+            divider: on(s.separator),
+            text,
+            secondary_text: if secondary_is_text {
+                text
+            } else {
+                on(s.secondary_label)
+            },
+            // Kyde's dim text isn't only decoration (counts, hints, inactive icons, line
+            // numbers), and the system's tertiary label is too faint to read as that: the
+            // label colour at a strength between its tertiary and its secondary.
+            line_number: wash(dim),
+            caret: text,
+            caret_row: wash(0.03),
+            selected_bg: on(s.selection),
+            primary: s.accent,
+            diff_separator_bg: wash(0.05),
+            syn_identifier: plain(self.syn_identifier),
+            syn_operator: plain(self.syn_operator),
+            syn_field: plain(self.syn_field),
+            syn_constant: plain(self.syn_constant),
+            ..self
+        }
+    }
+
     /// True if `self`'s colours match `other`'s (ignores font sizes / row height). Used to
     /// mark the active preset in Settings.
     pub fn same_palette(&self, other: &Theme) -> bool {
@@ -578,6 +723,41 @@ fn merge(file: Option<&str>) -> (Theme, bool) {
     (theme, repaired)
 }
 
+/// `saved` moved to today's colours if its palette is a superseded built-in (see
+/// [`superseded`]); its font sizes and row height are kept.
+fn moved(saved: &Theme) -> Option<Theme> {
+    superseded(saved).map(|now| Theme {
+        editor_font_size: saved.editor_font_size,
+        ui_font_size: saved.ui_font_size,
+        tree_row_height: saved.tree_row_height,
+        ..now
+    })
+}
+
+/// Today's colours for a saved palette that is a dark built-in exactly as it used to ship.
+/// `theme.json` always holds every key, so without this a changed default would never reach
+/// an existing install. A palette with even one colour edited is the user's own and stays.
+fn superseded(saved: &Theme) -> Option<Theme> {
+    // Only macOS's built-in dark palettes moved; elsewhere they are what they always were.
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    let old = Theme::classic_dark();
+    // Blue–Yellow Dark's conflict red was darker too (it rode the darker surface).
+    let old_tritan = Theme {
+        status_conflict: c(0xC81C1C),
+        syn_error: c(0xC81C1C),
+        ..apply_cvd(old, CVD_DARK_TR)
+    };
+    [
+        (old, Theme::default()),
+        (apply_cvd(old, CVD_DARK_RG), Theme::dark_redgreen()),
+        (old_tritan, Theme::dark_tritan()),
+    ]
+    .into_iter()
+    .find_map(|(was, now)| saved.same_palette(&was).then_some(now))
+}
+
 /// Load the theme, repairing the file as needed (missing file → write defaults; missing or
 /// invalid keys → filled from defaults; unknown keys → dropped). Editing one color never
 /// loses the rest.
@@ -586,7 +766,28 @@ fn load() -> Theme {
     if repaired {
         theme.save();
     }
-    theme
+    // A superseded built-in palette moves to today's in memory only: tests and tools load the
+    // theme too, and reading it must not rewrite a well-formed file. The app writes the move
+    // once, at launch ([`persist_moved_palette`]).
+    match moved(&theme) {
+        Some(now) => {
+            MOVED.store(true, std::sync::atomic::Ordering::Relaxed);
+            now
+        }
+        None => theme,
+    }
+}
+
+/// Whether loading the theme moved a superseded built-in palette that hasn't been written yet.
+static MOVED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Write the theme back if loading it moved a superseded built-in palette to today's colours,
+/// so `theme.json` shows what the app draws. The app calls this once at launch.
+pub fn persist_moved_palette() {
+    let theme = saved();
+    if MOVED.swap(false, std::sync::atomic::Ordering::Relaxed) {
+        theme.save();
+    }
 }
 
 impl Theme {
@@ -632,7 +833,118 @@ fn write_theme() -> std::sync::RwLockWriteGuard<'static, Option<Theme>> {
 /// first call (and writes defaults if absent). Returns by value (cheap — `Theme: Copy`), so
 /// `theme::get().primary` and `let t = theme::get();` both work unchanged.
 pub fn get() -> Theme {
-    read_overlay().over(saved())
+    read_overlay().over(drawn(saved(), read_system()))
+}
+
+/// The palette the user chose, as saved — without the system's colours or an [`Overlay`]. What
+/// a theme picker compares its presets against.
+#[must_use]
+pub fn chosen() -> Theme {
+    saved()
+}
+
+/// The system's own colours for a window in one appearance, as the platform reports them
+/// (translucent where the system's are: [`Theme::with_system`] lays those over the content
+/// surface). macOS fills these in; a built-in palette is drawn with them in place of its own
+/// surfaces, text and accent, so Kyde follows the system's look and the user's accent colour.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SystemColors {
+    /// Window background: the frame behind the content.
+    pub window: Rgba,
+    /// Content background: lists, editors.
+    pub content: Rgba,
+    /// Primary text.
+    pub label: Rgba,
+    /// Secondary text.
+    pub secondary_label: Rgba,
+    /// Separator lines.
+    pub separator: Rgba,
+    /// The user's accent colour.
+    pub accent: Rgba,
+    /// A selected row in a list that isn't the focus.
+    pub selection: Rgba,
+    /// The system's green, blue, red and orange: what its own icons and badges are drawn in.
+    pub green: Rgba,
+    /// See [`SystemColors::green`].
+    pub blue: Rgba,
+    /// See [`SystemColors::green`].
+    pub red: Rgba,
+    /// See [`SystemColors::green`].
+    pub orange: Rgba,
+}
+
+/// The system's colours for its dark and its light appearance (`None` until a platform sets
+/// them, and wherever none does).
+#[derive(Clone, Copy, Default)]
+struct System {
+    dark: Option<SystemColors>,
+    light: Option<SystemColors>,
+}
+
+static SYSTEM: RwLock<System> = RwLock::new(System {
+    dark: None,
+    light: None,
+});
+
+// Poison-tolerant like `read_theme`: every writer replaces the whole `Copy` value at once.
+fn read_system() -> System {
+    *SYSTEM
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Hand over the system's colours for its dark and light appearances (live: the next `get()`
+/// draws the built-in palettes with them). Not persisted.
+pub fn set_system_colors(dark: Option<SystemColors>, light: Option<SystemColors>) {
+    *SYSTEM
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = System { dark, light };
+}
+
+/// `saved` as drawn: a built-in palette takes the system's colours for its appearance; a
+/// palette with any colour of the user's own is drawn exactly as saved.
+fn drawn(saved: Theme, system: System) -> Theme {
+    let colors = match builtin_dark() {
+        Some(true) => system.dark,
+        Some(false) => system.light,
+        None => None,
+    };
+    colors.map_or(saved, |s| saved.with_system(&s))
+}
+
+/// Whether the saved palette is a built-in dark one (`Some(true)`), a built-in light one, or
+/// the user's own (`None`). Kept beside the saved theme, because `get()` runs many times a
+/// frame and comparing palettes isn't free.
+static BUILTIN: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+fn builtin_dark() -> Option<bool> {
+    match BUILTIN.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => Some(true),
+        2 => Some(false),
+        _ => None,
+    }
+}
+
+/// Note which kind of palette `t` is, whenever the saved theme is replaced.
+fn note_palette(t: &Theme) {
+    let dark = [
+        Theme::default(),
+        Theme::dark_redgreen(),
+        Theme::dark_tritan(),
+    ];
+    let light = [
+        Theme::light(),
+        Theme::light_redgreen(),
+        Theme::light_tritan(),
+    ];
+    let kind = if dark.iter().any(|p| t.same_palette(p)) {
+        1
+    } else if light.iter().any(|p| t.same_palette(p)) {
+        2
+    } else {
+        0
+    };
+    BUILTIN.store(kind, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// The theme as saved in `theme.json` (no overlay), loaded on first use.
@@ -642,6 +954,7 @@ fn saved() -> Theme {
     }
     let loaded = load();
     *write_theme() = Some(loaded);
+    note_palette(&loaded);
     loaded
 }
 
@@ -773,6 +1086,7 @@ pub fn update(f: impl FnOnce(&mut Theme)) {
     let mut t = (*guard).unwrap_or_else(load);
     f(&mut t);
     *guard = Some(t);
+    note_palette(&t);
     t.save();
 }
 
@@ -794,6 +1108,7 @@ pub fn set_palette_ephemeral(palette: Theme) {
     t.ui_font_size = uf;
     t.tree_row_height = rh;
     *guard = Some(t);
+    note_palette(&t);
 }
 
 /// Corner radius (px) of the island panels (tree / editor).
@@ -849,10 +1164,19 @@ pub mod font {
         crate::read_overlay().editor.map_or(FAMILY, |f| f.family)
     }
 
-    /// UI chrome font family.
+    /// The text system's name for the platform's own UI font.
+    const SYSTEM_UI: &str = ".SystemUIFont";
+
+    /// UI chrome font family. On macOS the system's own (San Francisco), so chrome reads like
+    /// a native window's; elsewhere the bundled Inter.
     #[must_use]
     pub fn ui_family() -> &'static str {
-        crate::read_overlay().ui.map_or(UI_FAMILY, |f| f.family)
+        let default = if cfg!(target_os = "macos") {
+            SYSTEM_UI
+        } else {
+            UI_FAMILY
+        };
+        crate::read_overlay().ui.map_or(default, |f| f.family)
     }
 
     /// Terminal font family: the terminal look's, else the code font.
@@ -886,7 +1210,7 @@ mod tests {
     fn missing_file_uses_defaults_and_repairs() {
         let (t, repaired) = merge(None);
         assert!(repaired);
-        assert!(approx(t.primary, 0x3574F0));
+        assert_eq!(hex::of(t.primary), hex::of(Theme::default().primary));
     }
 
     #[test]
@@ -894,14 +1218,83 @@ mod tests {
         let (t, repaired) = merge(Some(r##"{ "primary": "#FF0000" }"##));
         assert!(repaired); // missing keys → needs rewrite
         assert!(approx(t.primary, 0xFF0000)); // override kept
-        assert!(approx(t.main_bg, 0x191A1C)); // default filled
+        assert_eq!(hex::of(t.main_bg), hex::of(Theme::default().main_bg)); // default filled
+    }
+
+    // (macOS only: elsewhere the built-in dark palette never changed.)
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_saved_old_default_moves_to_the_new_one_unless_edited() {
+        let old = Theme {
+            ui_font_size: 15.0,
+            ..Theme::classic_dark()
+        };
+        let t = moved(&old).expect("the old default is superseded");
+        assert!(t.same_palette(&Theme::default()));
+        assert!((t.ui_font_size - 15.0).abs() < f32::EPSILON, "sizes kept");
+
+        // One colour changed by hand: it's the user's palette now, and stays as saved.
+        let edited = Theme {
+            primary: c(0xFF0000),
+            ..old
+        };
+        assert!(moved(&edited).is_none());
+    }
+
+    #[test]
+    fn a_built_in_palette_takes_the_systems_colours_and_keeps_its_own_semantics() {
+        let s = SystemColors {
+            window: c(0x323232),
+            content: c(0x1E1E1E),
+            label: Rgba {
+                a: 0.85,
+                ..c(0xFFFFFF)
+            },
+            secondary_label: Rgba {
+                a: 0.55,
+                ..c(0xFFFFFF)
+            },
+            separator: Rgba {
+                a: 0.1,
+                ..c(0xFFFFFF)
+            },
+            accent: c(0xA550A7), // the user's accent: purple
+            selection: c(0x464646),
+            green: c(0x30D158),
+            blue: c(0x0091FF),
+            red: c(0xFF4245),
+            orange: c(0xFF9230),
+        };
+        let base = Theme::default();
+        let t = base.with_system(&s);
+        assert!(approx(t.main_bg, 0x1E1E1E) && approx(t.frame_bg, 0x323232));
+        assert!(approx(t.primary, 0xA550A7));
+        // White at 85% over the content surface — opaque, as every theme colour is.
+        assert!(approx(t.text, 0xDDDDDD) && (t.text.a - 1.0).abs() < f32::EPSILON);
+        assert!(
+            approx(t.syn_identifier, 0xDDDDDD),
+            "plain code follows the text"
+        );
+        // The system's green, a third of the way to the label colour.
+        assert!(
+            approx(t.status_added, 0x6EDF8A),
+            "Kyde Dark's badges follow the system's"
+        );
+        // No system counterpart: the palette's own.
+        assert_eq!(hex::of(t.syn_keyword), hex::of(base.syn_keyword));
+        // Colours tuned to stay apart for a colour-vision deficiency are left alone.
+        let cvd = Theme::dark_redgreen();
+        assert_eq!(
+            hex::of(cvd.with_system(&s).status_added),
+            hex::of(cvd.status_added)
+        );
     }
 
     #[test]
     fn invalid_color_falls_back_to_default() {
         let (t, repaired) = merge(Some(r#"{ "primary": "not-a-color" }"#));
         assert!(repaired);
-        assert!(approx(t.primary, 0x3574F0));
+        assert_eq!(hex::of(t.primary), hex::of(Theme::default().primary));
     }
 
     #[test]
@@ -1069,7 +1462,7 @@ mod tests {
                 check(a, b, 12.0, p);
             }
             // Legibility: every carrying colour readable on the editor surface (floor 2.8;
-            // min measured 3.02 — clears WCAG 3:1 for large/bold UI text).
+            // min measured 3.02, 3.10 on macOS — clears WCAG 3:1 for large/bold UI text).
             for (label, col) in [
                 ("status_added", t.status_added),
                 ("status_modified", t.status_modified),
@@ -1193,9 +1586,15 @@ mod hex {
     use kyde_color::Color as Rgba;
     use serde::{Deserialize, Deserializer, Serializer};
 
-    pub fn serialize<S: Serializer>(c: &Rgba, s: S) -> Result<S::Ok, S::Error> {
+    /// `c` as the 8-bit channels it is saved as.
+    pub fn of(c: Rgba) -> [u8; 3] {
         let to = |f: f32| (f.clamp(0.0, 1.0) * 255.0).round() as u8;
-        s.serialize_str(&format!("#{:02X}{:02X}{:02X}", to(c.r), to(c.g), to(c.b)))
+        [to(c.r), to(c.g), to(c.b)]
+    }
+
+    pub fn serialize<S: Serializer>(color: &Rgba, ser: S) -> Result<S::Ok, S::Error> {
+        let [r, g, b] = of(*color);
+        ser.serialize_str(&format!("#{r:02X}{g:02X}{b:02X}"))
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Rgba, D::Error> {

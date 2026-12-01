@@ -45,15 +45,20 @@ impl Kyde {
                     .gap_1()
                     .px_2()
                     .py_0p5()
-                    .rounded_md()
-                    .when(active, |d| d.bg(t.selected_bg))
+                    // macOS: a neutral capsule, like the editor's tabs.
+                    .map(|d| {
+                        if ui::MAC_LOOK {
+                            d.rounded_full().when(active, |d| d.bg(t.bg_light))
+                        } else {
+                            d.rounded_md().when(active, |d| d.bg(t.selected_bg))
+                        }
+                    })
                     .when(!active, |d| d.hover(|d| d.bg(t.bg_mid)))
                     .cursor_pointer()
                     .font_family(ui)
                     .text_size(px(12.0))
-                    // `selected_bg` is a subtle tint (NOT the accent fill), so the active tab
-                    // uses the general text colour — like the Settings sidebar / tree rows.
-                    // `primary_text` (white) was unreadable on the light-mode light-blue tint.
+                    // A subtle fill (NOT the accent), so the active tab uses the general text
+                    // colour: `primary_text` (white) is unreadable on a light theme's fill.
                     .text_color(if active { t.text } else { t.secondary_text })
                     .on_mouse_down(
                         MouseButton::Left,
@@ -183,11 +188,15 @@ impl Kyde {
             // Inside the right column already (right of the full-height rail) → no left pad;
             // aligns with the body island above it.
             .pr(px(theme::FRAME_GAP))
+            // Over the system sidebar the panel keeps to the solid side: it starts where the
+            // content does, and the sidebar runs down beside it.
+            .when_some(self.glass_seam(self.agents_only(), cx), |d, x| {
+                d.pl(px((x - RAIL_W + theme::FRAME_GAP).max(0.0)))
+            })
             // Maximized has no body above it, so it needs the top frame gap the body used to
             // provide; docked mode gets its top spacing from the resize divider instead.
             .when(self.term.panel.maximized, |d| d.pt(px(theme::FRAME_GAP)))
             .pb(px(theme::FRAME_GAP))
-            .bg(t.frame_bg)
             // No resize divider when maximized (it fills the column).
             .when(!self.term.panel.maximized, |d| d.child(divider))
             .child(island)

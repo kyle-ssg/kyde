@@ -300,9 +300,9 @@ impl Kyde {
             .flex_col()
             .flex_1()
             .min_h_0()
-            .bg(t.panel_bg)
+            .bg(chrome::side_fill(cx))
             .rounded(px(theme::ISLAND_RADIUS))
-            .text_color(t.text)
+            .text_color(chrome::side_text(cx))
             .font_family(ui)
             .text_size(px(theme::get().ui_font_size + 1.0))
             .child(search_header)
@@ -316,7 +316,12 @@ impl Kyde {
             .gap(px(theme::FRAME_GAP))
             .w(px(self.browse.tree_width))
             .flex_none()
-            .h_full()
+            // Over the system sidebar it runs under the status bar's row to the window's
+            // bottom (stretched by its row, so the negative margin lengthens it).
+            .map(|d| match self.glass_panel_drop(cx) {
+                drop if drop > 0.0 => d.mb(px(-drop)),
+                _ => d.h_full(),
+            })
             .child(list_island)
             .child(self.render_commit_bar(cx))
             .into_any_element()
@@ -363,7 +368,7 @@ impl Kyde {
             .h(px(150.0))
             .flex_none()
             .p_2()
-            .bg(t.panel_bg)
+            .bg(chrome::side_fill(cx))
             .rounded(px(theme::ISLAND_RADIUS))
             .child(
                 div()

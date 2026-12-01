@@ -293,6 +293,7 @@ impl Kyde {
             menu_focus_pending: false,
             menu_return_focus: None,
             main_window_bounds: None,
+            main_window: None,
             chrome: chrome::WindowChrome::new(),
             diff_view_open: false,
             rollback_win: None,
