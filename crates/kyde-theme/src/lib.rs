@@ -377,7 +377,7 @@ impl Theme {
 
             text: c(0xDFDFE0),
             secondary_text: c(0xDFDFE0),
-            line_number: c(0x5A5A5E),
+            line_number: c(0x808084),
 
             caret: c(0xDFDFE0),
             caret_row: c(0x27272A),
@@ -566,6 +566,9 @@ impl Theme {
             )
         };
         let text = on(s.label);
+        // (A little stronger on a light surface, where the same strength reads fainter.)
+        let light = 0.2126 * s.content.r + 0.7152 * s.content.g + 0.0722 * s.content.b > 0.5;
+        let dim = if light { 0.52 } else { 0.45 };
         // A palette whose secondary text is its text (Kyde Dark) keeps them the same.
         let secondary_is_text = hex::of(self.secondary_text) == hex::of(self.text);
         // Identifiers and operators are plain text in every built-in palette.
@@ -608,7 +611,10 @@ impl Theme {
             } else {
                 on(s.secondary_label)
             },
-            line_number: on(s.tertiary_label),
+            // Kyde's dim text isn't only decoration (counts, hints, inactive icons, line
+            // numbers), and the system's tertiary label is too faint to read as that: the
+            // label colour at a strength between its tertiary and its secondary.
+            line_number: wash(dim),
             caret: text,
             caret_row: wash(0.03),
             selected_bg: on(s.selection),
@@ -851,8 +857,6 @@ pub struct SystemColors {
     pub label: Rgba,
     /// Secondary text.
     pub secondary_label: Rgba,
-    /// Dimmest text and marks.
-    pub tertiary_label: Rgba,
     /// Separator lines.
     pub separator: Rgba,
     /// The user's accent colour.
@@ -1248,10 +1252,6 @@ mod tests {
             },
             secondary_label: Rgba {
                 a: 0.55,
-                ..c(0xFFFFFF)
-            },
-            tertiary_label: Rgba {
-                a: 0.25,
                 ..c(0xFFFFFF)
             },
             separator: Rgba {

@@ -57,7 +57,6 @@ fn resolve() -> Option<theme::SystemColors> {
         content: rgba(NSColor::controlBackgroundColor())?,
         label: rgba(NSColor::labelColor())?,
         secondary_label: rgba(NSColor::secondaryLabelColor())?,
-        tertiary_label: rgba(NSColor::tertiaryLabelColor())?,
         separator: rgba(NSColor::separatorColor())?,
         accent: rgba(NSColor::controlAccentColor())?,
         selection: rgba(NSColor::unemphasizedSelectedContentBackgroundColor())?,
