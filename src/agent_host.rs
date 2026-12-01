@@ -471,6 +471,9 @@ struct Shared {
     agent: bool,
     started: Instant,
     last_output: Mutex<Instant>,
+    /// When a client last wrote to the agent's terminal (on the clock its reports are
+    /// stamped with).
+    last_input: Mutex<Option<std::time::SystemTime>>,
     /// The agent's latest hook report (`watch` keeps it current).
     report: Mutex<Option<Report>>,
     /// When somebody was last there (a viewer attached, a client sent something) or the agent
@@ -593,6 +596,9 @@ impl Shared {
             }),
             background: report.is_some_and(|r| r.background),
             quiet: lock(&self.last_output).elapsed(),
+            typed: lock(&self.last_input)
+                .filter(|typed| report.is_some_and(|r| *typed > r.at))
+                .map(|typed| now.duration_since(typed).unwrap_or_default()),
             age: self.started.elapsed(),
         })
     }
@@ -914,6 +920,7 @@ fn run(spec: &str, fd: &str) -> io::Result<()> {
         agent: spec.agent,
         started: Instant::now(),
         last_output: Mutex::new(Instant::now()),
+        last_input: Mutex::new(None),
         report: Mutex::new(None),
         attended: Mutex::new(Some(Instant::now())),
         closed: Mutex::new(false),
@@ -1059,6 +1066,7 @@ fn serve(mut stream: UnixStream, shared: &Shared) {
                 shared.signal(libc::SIGWINCH);
             }
             INPUT => {
+                *lock(&shared.last_input) = Some(std::time::SystemTime::now());
                 let _ = lock(&shared.writer).write_all(&payload);
             }
             RESIZE => {
