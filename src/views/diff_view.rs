@@ -130,17 +130,11 @@ impl Kyde {
                 .text_color(t.text)
         };
 
-        // Image file selected → preview it centered + scaled (same as Browse), not a text diff.
+        // Image file selected → preview it scaled to fit (same as Browse), not a text diff.
         if let Some(rel) = self.diff.image.clone() {
             let abs = self.repo_root.as_ref().map(|r| r.join(&rel)).unwrap_or(rel);
             return island()
-                .id("diff-image-scroll")
-                .overflow_scroll()
-                .flex()
-                .items_center()
-                .justify_center()
-                .p_4()
-                .child(img(abs).max_w_full().max_h_full())
+                .child(self.render_image_preview(ImagePane::Diff, abs, window, cx))
                 .into_any_element();
         }
 

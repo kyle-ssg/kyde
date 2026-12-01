@@ -49,24 +49,17 @@ impl Kyde {
         } else {
             let image = self.browse.open_path.clone().filter(|p| is_image(p));
             let editor_area = if let Some(rel) = &image {
-                // Inline image preview, centered, scaled to fit the pane.
+                // Inline image preview, scaled to fit the pane until it's zoomed. `min_*_0`:
+                // the pane takes the room there is, not the picture's own size.
                 let abs = self
                     .repo_root
                     .as_ref()
                     .map_or_else(|| rel.clone(), |r| r.join(rel));
                 div()
-                    .id("image-scroll")
-                    .overflow_scroll()
                     .flex_1()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .p_4()
-                    .child(
-                        crate::widgets::safe_img::local(abs)
-                            .max_w_full()
-                            .max_h_full(),
-                    )
+                    .min_w_0()
+                    .min_h_0()
+                    .child(self.render_image_preview(ImagePane::Browse, abs, window, cx))
                     .into_any_element()
             } else if self
                 .browse

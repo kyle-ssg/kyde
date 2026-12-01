@@ -14,6 +14,7 @@ mod file_ops;
 mod find;
 mod finder;
 mod history;
+mod image_view;
 mod keyboard;
 mod local_history;
 #[cfg(target_os = "linux")]
@@ -37,4 +38,5 @@ pub(crate) use context_menu::MenuEntry;
 #[cfg(feature = "terminal")]
 pub(crate) use context_menu::MenuLead;
 pub(crate) use file_ops::{REVEAL_IN_FILES, REVEAL_IN_TERMINAL};
+pub(crate) use image_view::{ImagePane, ImageZoom};
 pub(crate) use keyboard::{nav_keys, NavTarget};
