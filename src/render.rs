@@ -695,10 +695,12 @@ impl Kyde {
 
     /// Height the terminal panel takes under the body when docked (0 when it isn't).
     fn term_docked_h(&self) -> f32 {
-        match self.term_shown() {
-            (true, false) => self.term.height,
-            _ => 0.0,
+        // (Without the `terminal` feature there is no panel, and no height to it.)
+        #[cfg(feature = "terminal")]
+        if let (true, false) = self.term_shown() {
+            return self.term.height;
         }
+        0.0
     }
 
     /// Where the window's glass left side ends and its solid content begins (x): the right
