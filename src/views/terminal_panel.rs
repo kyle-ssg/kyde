@@ -45,9 +45,14 @@ impl Kyde {
                     .gap_1()
                     .px_2()
                     .py_0p5()
-                    .rounded_full()
-                    // A neutral capsule, like the editor's tabs.
-                    .when(active, |d| d.bg(t.bg_light))
+                    // macOS: a neutral capsule, like the editor's tabs.
+                    .map(|d| {
+                        if ui::MAC_LOOK {
+                            d.rounded_full().when(active, |d| d.bg(t.bg_light))
+                        } else {
+                            d.rounded_md().when(active, |d| d.bg(t.selected_bg))
+                        }
+                    })
                     .when(!active, |d| d.hover(|d| d.bg(t.bg_mid)))
                     .cursor_pointer()
                     .font_family(ui)

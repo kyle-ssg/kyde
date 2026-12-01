@@ -91,17 +91,29 @@ impl Kyde {
                 .px_3()
                 .h(px(28.0))
                 .flex_none()
-                .rounded_full()
+                .map(|d| {
+                    if ui::MAC_LOOK {
+                        d.rounded_full()
+                    } else {
+                        d.rounded_md()
+                    }
+                })
                 .border_1()
                 .cursor_pointer()
-                // Capsules, like a native tab bar: the active tab is a neutral fill, a preview
-                // (temporary) tab a grey outline so it reads as "tentative", the rest bare.
+                // A preview (temporary) tab is a grey outline with a faint fill, so it reads
+                // as "tentative". A permanent active tab: on macOS a neutral capsule, like a
+                // native tab bar's; elsewhere the same outline + fill in the accent. Inactive
+                // permanent tabs are bare.
                 .when(preview, |d| {
                     d.bg(gpui::rgba(0x8A909022))
                         .border_color(gpui::rgb(0x6B7079))
                 })
                 .when(active && !preview, |d| {
-                    d.bg(t.bg_light).border_color(gpui::rgba(0x00000000))
+                    if ui::MAC_LOOK {
+                        d.bg(t.bg_light).border_color(gpui::rgba(0x00000000))
+                    } else {
+                        d.bg(gpui::rgba(0x3574F026)).border_color(t.primary)
+                    }
                 })
                 .when(!active && !preview, |d| {
                     d.border_color(gpui::rgba(0x00000000))

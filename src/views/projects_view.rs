@@ -475,11 +475,21 @@ impl Kyde {
                 .h(px(28.0))
                 .flex_none()
                 .max_w(px(220.0))
-                .rounded_full()
+                .map(|d| {
+                    if ui::MAC_LOOK {
+                        d.rounded_full()
+                    } else {
+                        d.rounded_md()
+                    }
+                })
                 .border_1()
                 .cursor_pointer()
                 .when(active, |d| {
-                    d.bg(t.bg_light).border_color(gpui::rgba(0x00000000))
+                    if ui::MAC_LOOK {
+                        d.bg(t.bg_light).border_color(gpui::rgba(0x00000000))
+                    } else {
+                        d.bg(gpui::rgba(0x3574F026)).border_color(t.primary)
+                    }
                 })
                 .when(!active, |d| {
                     d.border_color(gpui::rgba(0x00000000))

@@ -249,7 +249,13 @@ const CVD_DARK_TR: Cvd = Cvd {
     added: 0x4FB84F,
     modified: 0xFF8FB5,
     deleted: 0x8A8F98,
-    conflict: 0xD42222, // bright enough to hold 3:1 on `main_bg`
+    // Bright enough to hold 3:1 on macOS's lighter `main_bg`; the classic palette's own red
+    // elsewhere.
+    conflict: if cfg!(target_os = "macos") {
+        0xD42222
+    } else {
+        0xC81C1C
+    },
     ins_bg: 0x1C3A1C,
     del_bg: 0x33363B,
     mod_bg: 0x4A2230,
@@ -317,7 +323,46 @@ fn apply_cvd(base: Theme, a: Cvd) -> Theme {
 }
 
 impl Default for Theme {
+    /// **Kyde Dark**: on macOS the palette tuned to its dark windows, elsewhere the one Kyde
+    /// has always had.
     fn default() -> Self {
+        if cfg!(target_os = "macos") {
+            Self::mac_dark()
+        } else {
+            Self::classic_dark()
+        }
+    }
+}
+
+impl Theme {
+    /// Kyde Dark as it has always been, and still is off macOS: the darker, bluer IDE palette.
+    /// It differs from [`Theme::mac_dark`] in its surfaces, text, selection and accent only.
+    fn classic_dark() -> Self {
+        Self {
+            frame_bg: c(0x262729),
+            main_bg: c(0x191A1C),
+            panel_bg: c(0x191A1C),
+            bg_mid: c(0x26282B),
+            bg_light: c(0x323438),
+            divider: c(0x26272B),
+            titlebar_bg: c(0x262729),
+            text: c(0xD1D3D9),
+            secondary_text: c(0xD1D3D9),
+            line_number: c(0x4B5059),
+            caret: c(0xCED0D6),
+            caret_row: c(0x1F2023),
+            selected_bg: c(0x2E436E),
+            primary: c(0x3574F0),
+            diff_separator_bg: c(0x2B2D30),
+            syn_identifier: c(0xD1D3D9),
+            syn_operator: c(0xD1D3D9),
+            ..Self::mac_dark()
+        }
+    }
+
+    /// Kyde Dark on macOS (where a built-in palette is mostly drawn with the system's own
+    /// colours anyway — this is what's under them, and what a screenshot run shows).
+    fn mac_dark() -> Self {
         Self {
             // Surfaces and text sit on the neutrals of a native macOS dark-mode window (its
             // toolbar, content, control fill, separator and label greys), so Kyde reads as
@@ -683,35 +728,15 @@ fn moved(saved: &Theme) -> Option<Theme> {
     })
 }
 
-/// Kyde Dark as it shipped before its surfaces and text moved to macOS's dark-window neutrals.
-fn dark_before_macos_neutrals() -> Theme {
-    Theme {
-        frame_bg: c(0x262729),
-        main_bg: c(0x191A1C),
-        panel_bg: c(0x191A1C),
-        bg_mid: c(0x26282B),
-        bg_light: c(0x323438),
-        divider: c(0x26272B),
-        titlebar_bg: c(0x262729),
-        text: c(0xD1D3D9),
-        secondary_text: c(0xD1D3D9),
-        line_number: c(0x4B5059),
-        caret: c(0xCED0D6),
-        caret_row: c(0x1F2023),
-        selected_bg: c(0x2E436E),
-        primary: c(0x3574F0),
-        diff_separator_bg: c(0x2B2D30),
-        syn_identifier: c(0xD1D3D9),
-        syn_operator: c(0xD1D3D9),
-        ..Theme::default()
-    }
-}
-
 /// Today's colours for a saved palette that is a dark built-in exactly as it used to ship.
 /// `theme.json` always holds every key, so without this a changed default would never reach
 /// an existing install. A palette with even one colour edited is the user's own and stays.
 fn superseded(saved: &Theme) -> Option<Theme> {
-    let old = dark_before_macos_neutrals();
+    // Only macOS's built-in dark palettes moved; elsewhere they are what they always were.
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    let old = Theme::classic_dark();
     // Blue–Yellow Dark's conflict red was darker too (it rode the darker surface).
     let old_tritan = Theme {
         status_conflict: c(0xC81C1C),
@@ -1181,7 +1206,7 @@ mod tests {
     fn missing_file_uses_defaults_and_repairs() {
         let (t, repaired) = merge(None);
         assert!(repaired);
-        assert!(approx(t.primary, 0x0A84FF));
+        assert_eq!(hex::of(t.primary), hex::of(Theme::default().primary));
     }
 
     #[test]
@@ -1189,14 +1214,16 @@ mod tests {
         let (t, repaired) = merge(Some(r##"{ "primary": "#FF0000" }"##));
         assert!(repaired); // missing keys → needs rewrite
         assert!(approx(t.primary, 0xFF0000)); // override kept
-        assert!(approx(t.main_bg, 0x212124)); // default filled
+        assert_eq!(hex::of(t.main_bg), hex::of(Theme::default().main_bg)); // default filled
     }
 
+    // (macOS only: elsewhere the built-in dark palette never changed.)
+    #[cfg(target_os = "macos")]
     #[test]
     fn a_saved_old_default_moves_to_the_new_one_unless_edited() {
         let old = Theme {
             ui_font_size: 15.0,
-            ..dark_before_macos_neutrals()
+            ..Theme::classic_dark()
         };
         let t = moved(&old).expect("the old default is superseded");
         assert!(t.same_palette(&Theme::default()));
@@ -1267,7 +1294,7 @@ mod tests {
     fn invalid_color_falls_back_to_default() {
         let (t, repaired) = merge(Some(r#"{ "primary": "not-a-color" }"#));
         assert!(repaired);
-        assert!(approx(t.primary, 0x0A84FF));
+        assert_eq!(hex::of(t.primary), hex::of(Theme::default().primary));
     }
 
     #[test]
@@ -1435,7 +1462,7 @@ mod tests {
                 check(a, b, 12.0, p);
             }
             // Legibility: every carrying colour readable on the editor surface (floor 2.8;
-            // min measured 3.10 — clears WCAG 3:1 for large/bold UI text).
+            // min measured 3.02, 3.10 on macOS — clears WCAG 3:1 for large/bold UI text).
             for (label, col) in [
                 ("status_added", t.status_added),
                 ("status_modified", t.status_modified),

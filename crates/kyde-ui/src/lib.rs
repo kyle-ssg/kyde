@@ -3,6 +3,11 @@
 //! Kyde: buttons, tab pills, badges, checkboxes, context-menu icons, colour + scrollbar maths,
 //! and the file-tree row (`tree::item<V>`, generic over the hosting view). Depends only on
 //! gpui + kyde-theme.
+/// Whether widgets take macOS's native shapes: capsule tabs, a menu's accent highlight in an
+/// inset pill, drawn chevrons (the system font's arrow glyphs are tiny), veiled hovers. Off
+/// macOS every widget is drawn as it always was.
+pub const MAC_LOOK: bool = cfg!(target_os = "macos");
+
 mod badge;
 mod button;
 mod checkbox;

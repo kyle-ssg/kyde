@@ -175,7 +175,12 @@ impl Kyde {
                         div()
                             .max_w(px(240.0))
                             .truncate()
-                            .font_family(theme::font::ui_family())
+                            // The code font; on macOS the row's own (system) font.
+                            .font_family(if ui::MAC_LOOK {
+                                theme::font::ui_family()
+                            } else {
+                                theme::font::family()
+                            })
                             .child(SharedString::from(b)),
                     )
             }))

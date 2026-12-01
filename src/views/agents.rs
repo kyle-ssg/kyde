@@ -8362,15 +8362,18 @@ impl Kyde {
                 .flex_1()
                 .min_w_0()
                 .truncate()
-                // The selected row reads like a system sidebar's: its title in semibold.
-                .when(selected, |d| d.font_weight(gpui::FontWeight::SEMIBOLD))
+                // macOS: the selected row reads like a system sidebar's, its title semibold.
+                .when(selected && ui::MAC_LOOK, |d| {
+                    d.font_weight(gpui::FontWeight::SEMIBOLD)
+                })
                 .child(title)
                 .into_any_element()
         };
         // No session open in it: the row steps back, so the ones with agents stand out — but
         // never the selected one.
         let open = self.agents_has_tabs(wt);
-        let idle = cfg!(feature = "terminal") && !renaming && !open && !selected;
+        let stands_out = selected && ui::MAC_LOOK;
+        let idle = cfg!(feature = "terminal") && !renaming && !open && !stands_out;
         let lines = div()
             .flex()
             .flex_col()
@@ -8465,12 +8468,21 @@ impl Kyde {
                     this.open_menu(e.position, MenuTarget::AgentRow(menu_wt.clone()), cx);
                 }),
             );
-        // The tree lines sit left of the pill, so a selected row's fill starts at its dot
-        // and never runs under them.
+        let lines = tree_connector(last, chrome::side_line(cx));
+        if !ui::MAC_LOOK {
+            // The pill is the whole row, the tree lines inside it.
+            return pill
+                .relative()
+                .pl(px(WT_DOT_X))
+                .children(lines)
+                .into_any_element();
+        }
+        // macOS: the tree lines sit left of the pill, so a selected row's fill starts at its
+        // dot and never runs under them.
         div()
             .relative()
             .pl(px(WT_DOT_X - PILL_PAD))
-            .children(tree_connector(last, chrome::side_line(cx)))
+            .children(lines)
             .child(pill)
             .into_any_element()
     }
@@ -9170,12 +9182,25 @@ impl Kyde {
                     .h(px(22.0))
                     .pl_2()
                     .pr_1()
-                    // A borderless capsule, like every other tab.
-                    .rounded_full()
+                    // macOS: a borderless capsule, like every other tab. Elsewhere a rounded
+                    // rectangle, the active one with a faint border.
+                    .map(|d| {
+                        if ui::MAC_LOOK {
+                            d.rounded_full()
+                        } else {
+                            d.rounded_md().border_1()
+                        }
+                    })
                     .cursor_pointer()
-                    .when(active, |d| d.bg(t.bg_light).text_color(t.text))
+                    .when(active, |d| {
+                        d.bg(t.bg_light)
+                            .text_color(t.text)
+                            .when(!ui::MAC_LOOK, |d| d.border_color(t.divider))
+                    })
                     .when(!active, |d| {
-                        d.text_color(t.line_number).hover(|d| d.bg(t.bg_mid))
+                        d.text_color(t.line_number)
+                            .hover(|d| d.bg(t.bg_mid))
+                            .when(!ui::MAC_LOOK, |d| d.border_color(gpui::rgba(0x0000_0000)))
                     })
                     .child(status_dot(tab.shown))
                     // It continues a cloud session.
@@ -10332,7 +10357,10 @@ fn tree_connector(last: bool, line: kyde_color::Color) -> [gpui::Div; 2] {
             .absolute()
             .left(px(WT_LINE_X))
             .top(px(mid))
-            .w(px(WT_DOT_X - WT_LINE_X - PILL_PAD))
+            // It stops where a macOS row's pill starts; elsewhere just short of the dot.
+            .w(px(WT_DOT_X
+                - WT_LINE_X
+                - if ui::MAC_LOOK { PILL_PAD } else { 4.0 }))
             .h(px(1.0))
             .bg(line),
     ]

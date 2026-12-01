@@ -9,6 +9,33 @@ const POPUP_W: f32 = 340.0;
 /// Popup inset from the window's right edge.
 const POPUP_RIGHT: f32 = 8.0;
 
+/// A lit row of the branch popup: (its fill, its text colour if that changes, its dim marks'
+/// colour, a folder row's hover fill). macOS: a menu's highlight — the accent, with its own
+/// text colour, which the dim marks follow. Elsewhere: the selection fill it always had (a
+/// folder row's hover the lighter panel shade), text and marks unchanged.
+fn popup_lit() -> (
+    kyde_color::Color,
+    Option<kyde_color::Color>,
+    kyde_color::Color,
+    kyde_color::Color,
+) {
+    let t = theme::get();
+    if ui::MAC_LOOK {
+        (t.primary, Some(t.primary_text), t.primary_text, t.primary)
+    } else {
+        (t.selected_bg, None, t.line_number, t.bg_light)
+    }
+}
+
+/// `e` filled `bg`, in `text` if given.
+fn filled<E: gpui::Styled>(e: E, bg: kyde_color::Color, text: Option<kyde_color::Color>) -> E {
+    let e = e.bg(bg);
+    match text {
+        Some(c) => e.text_color(c),
+        None => e,
+    }
+}
+
 impl Kyde {
     /// Bottom status bar — currently just the branch switcher, anchored bottom-right.
     pub(crate) fn render_status_bar(
@@ -288,6 +315,7 @@ impl Kyde {
         // so use a faint white hairline that actually reads.
         let sep = gpui::rgba(0xFFFFFF1A);
         let hl = self.branch.hl;
+        let (lit_bg, lit_text, _, _) = popup_lit();
         let new_row = div()
             .mx_1()
             .px_2()
@@ -295,10 +323,8 @@ impl Kyde {
             .rounded_md()
             .cursor_pointer()
             .text_color(t.primary)
-            .when(hl == Some(0), |d| {
-                d.bg(t.primary).text_color(t.primary_text)
-            })
-            .hover(|s| s.bg(t.primary).text_color(t.primary_text))
+            .when(hl == Some(0), |d| filled(d, lit_bg, lit_text))
+            .hover(move |s| filled(s, lit_bg, lit_text))
             .child(SharedString::from(nb_label))
             // Opens the "Create New Branch" dialog (the search text prefills the name).
             .on_mouse_down(
@@ -323,10 +349,8 @@ impl Kyde {
             .rounded_md()
             .cursor_pointer()
             .text_color(t.text)
-            .when(hl == Some(1), |d| {
-                d.bg(t.primary).text_color(t.primary_text)
-            })
-            .hover(|s| s.bg(t.primary).text_color(t.primary_text))
+            .when(hl == Some(1), |d| filled(d, lit_bg, lit_text))
+            .hover(move |s| filled(s, lit_bg, lit_text))
             .child(SharedString::from(pull_label))
             .on_mouse_down(
                 MouseButton::Left,
@@ -447,6 +471,7 @@ impl Kyde {
 
     /// Render the branch tree (sections as roots, `/` segments as folders).
     fn branch_tree(&self, rows: Vec<BranchRow>, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
+        let (lit_bg, lit_text, lit_dim, folder_over) = popup_lit();
         let t = theme::get();
         let current = self.current_branch.clone();
         // Clicking a row opens the branch ACTIONS menu (Checkout / Merge…); the menu
@@ -477,31 +502,39 @@ impl Kyde {
                             .cursor_pointer()
                             .group("br-row")
                             .text_color(t.text)
-                            .when(lit, |d| d.bg(t.primary).text_color(t.primary_text))
-                            .hover(|s| s.bg(t.primary).text_color(t.primary_text))
-                            .child(
-                                svg()
-                                    .path(if expanded {
-                                        "icons/chevron-down.svg"
-                                    } else {
-                                        "icons/chevron-right.svg"
-                                    })
-                                    .size(px(12.0))
-                                    .flex_none()
-                                    .text_color(if lit { t.primary_text } else { t.line_number })
-                                    .group_hover("br-row", |s| s.text_color(t.primary_text)),
-                            )
+                            .when(lit, |d| filled(d, lit_bg, lit_text))
+                            .hover(move |s| filled(s, folder_over, lit_text))
+                            .map(|d| {
+                                if ui::MAC_LOOK {
+                                    d.child(
+                                        svg()
+                                            .path(if expanded {
+                                                "icons/chevron-down.svg"
+                                            } else {
+                                                "icons/chevron-right.svg"
+                                            })
+                                            .size(px(12.0))
+                                            .flex_none()
+                                            .text_color(if lit { lit_dim } else { t.line_number })
+                                            .group_hover("br-row", move |s| s.text_color(lit_dim)),
+                                    )
+                                } else {
+                                    d.child(
+                                        div()
+                                            .w(px(12.0))
+                                            .flex_none()
+                                            .text_color(t.line_number)
+                                            .child(if expanded { "▾" } else { "▸" }),
+                                    )
+                                }
+                            })
                             .when(!section, |d| {
                                 d.child(
                                     svg()
                                         .path("icons/folder.svg")
                                         .size(px(14.0))
-                                        .text_color(if lit {
-                                            t.primary_text
-                                        } else {
-                                            t.line_number
-                                        })
-                                        .group_hover("br-row", |s| s.text_color(t.primary_text)),
+                                        .text_color(if lit { lit_dim } else { t.line_number })
+                                        .group_hover("br-row", move |s| s.text_color(lit_dim)),
                                 )
                             })
                             .child(SharedString::from(r.label))
@@ -553,16 +586,16 @@ impl Kyde {
                             .rounded_md()
                             .group("br-row")
                             .text_color(t.text)
-                            .when(lit, |d| d.bg(t.primary).text_color(t.primary_text))
+                            .when(lit, |d| filled(d, lit_bg, lit_text))
                             .when(!is_current, |d| {
                                 d.cursor_pointer()
-                                    .hover(|s| s.bg(t.primary).text_color(t.primary_text))
+                                    .hover(move |s| filled(s, lit_bg, lit_text))
                             })
                             .child(
                                 div()
                                     .flex_none()
-                                    .text_color(if lit { t.primary_text } else { t.line_number })
-                                    .group_hover("br-row", |s| s.text_color(t.primary_text))
+                                    .text_color(if lit { lit_dim } else { t.line_number })
+                                    .group_hover("br-row", move |s| s.text_color(lit_dim))
                                     .child("⎇"),
                             )
                             .child(
@@ -576,12 +609,8 @@ impl Kyde {
                                 d.child(
                                     div()
                                         .flex_none()
-                                        .text_color(if lit {
-                                            t.primary_text
-                                        } else {
-                                            t.line_number
-                                        })
-                                        .group_hover("br-row", |s| s.text_color(t.primary_text))
+                                        .text_color(if lit { lit_dim } else { t.line_number })
+                                        .group_hover("br-row", move |s| s.text_color(lit_dim))
                                         .child(SharedString::from(s)),
                                 )
                             })
@@ -610,18 +639,14 @@ impl Kyde {
                                         .items_center()
                                         .gap_1()
                                         .flex_none()
-                                        .text_color(if lit {
-                                            t.primary_text
-                                        } else {
-                                            t.line_number
-                                        })
-                                        .group_hover("br-row", |s| s.text_color(t.primary_text))
+                                        .text_color(if lit { lit_dim } else { t.line_number })
+                                        .group_hover("br-row", move |s| s.text_color(lit_dim))
                                         .child(
                                             svg()
                                                 .path("icons/layers.svg")
                                                 .size(px(13.0))
                                                 .text_color(if lit {
-                                                    t.primary_text
+                                                    lit_dim
                                                 } else {
                                                     t.line_number
                                                 })
@@ -636,12 +661,8 @@ impl Kyde {
                                 d.child(
                                     div()
                                         .flex_none()
-                                        .text_color(if lit {
-                                            t.primary_text
-                                        } else {
-                                            t.line_number
-                                        })
-                                        .group_hover("br-row", |s| s.text_color(t.primary_text))
+                                        .text_color(if lit { lit_dim } else { t.line_number })
+                                        .group_hover("br-row", move |s| s.text_color(lit_dim))
                                         .child("✓"),
                                 )
                             })
@@ -650,12 +671,8 @@ impl Kyde {
                                 d.child(
                                     div()
                                         .flex_none()
-                                        .text_color(if lit {
-                                            t.primary_text
-                                        } else {
-                                            t.line_number
-                                        })
-                                        .group_hover("br-row", |s| s.text_color(t.primary_text))
+                                        .text_color(if lit { lit_dim } else { t.line_number })
+                                        .group_hover("br-row", move |s| s.text_color(lit_dim))
                                         .child("›"),
                                 )
                             })

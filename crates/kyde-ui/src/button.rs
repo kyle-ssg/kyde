@@ -82,11 +82,15 @@ pub fn icon_btn(id: impl Into<gpui::ElementId>, size: f32) -> gpui::Stateful<gpu
         .size(gpui::px(size))
         .rounded_md()
         .text_color(t.line_number)
-        // The text colour laid thinly, not a solid fill: it reads the same on a panel, and
-        // doesn't punch a block into a translucent surface (the macOS sidebar).
+        // macOS: the text colour laid thinly, not a solid fill — it reads the same on a panel,
+        // and doesn't punch a block into the system sidebar.
         .hover(move |s| {
-            s.bg(kyde_color::Color { a: 0.11, ..t.text })
-                .text_color(t.text)
+            s.bg(if crate::MAC_LOOK {
+                kyde_color::Color { a: 0.11, ..t.text }
+            } else {
+                t.bg_light
+            })
+            .text_color(t.text)
         })
         .cursor_pointer()
 }

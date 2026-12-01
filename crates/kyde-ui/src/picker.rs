@@ -33,10 +33,15 @@ pub fn nav_down(selected: usize, len: usize) -> usize {
     }
 }
 
-/// A row of a dropdown list, highlighted the way a menu's row is: the accent with its own text
-/// colour, when `lit` (the keyboard's row, or the current choice) and under the pointer.
+/// A row of a dropdown list. On macOS highlighted the way a menu's row is: the accent with
+/// its own text colour, when `lit` (the keyboard's row, or the current choice) and under the
+/// pointer.
 pub fn popup_row(id: impl Into<ElementId>, lit: bool) -> Stateful<Div> {
     let t = theme::get();
+    // Off macOS: the picker pill it always was.
+    if !crate::MAC_LOOK {
+        return row(id, lit, t.bg_mid).text_color(t.text);
+    }
     div()
         .id(id)
         .rounded_md()

@@ -3,8 +3,8 @@ use gpui::prelude::*;
 use gpui::{div, px, SharedString};
 use kyde_theme as theme;
 
-/// One pill of a tab strip, a borderless capsule: active = subtle filled bg; inactive
-/// = transparent with a hover bg. A `count` badge shows when > 0 (accent-filled when active).
+/// One pill of a tab strip: active = subtle filled bg (a borderless capsule on macOS, a
+/// rounded rectangle with a faint border elsewhere); inactive = transparent with a hover bg. A `count` badge shows when > 0 (accent-filled when active).
 pub fn tab_pill(
     id: impl Into<gpui::ElementId>,
     label: impl Into<SharedString>,
@@ -44,9 +44,19 @@ pub fn tab_pill_on(
         .gap(px(6.0))
         .px_3()
         .py_1()
-        .rounded_full()
+        .map(|d| {
+            if crate::MAC_LOOK {
+                d.rounded_full()
+            } else {
+                d.rounded_md()
+            }
+        })
         .cursor_pointer()
-        .when(active, |d| d.bg(fill).text_color(t.text))
+        .when(active, |d| {
+            d.bg(fill)
+                .text_color(t.text)
+                .when(!crate::MAC_LOOK, |d| d.border_1().border_color(t.divider))
+        })
         .when(!active, |d| d.text_color(idle).hover(move |d| d.bg(hover)))
         .child(label.into());
     if count > 0 {

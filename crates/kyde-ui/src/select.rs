@@ -137,14 +137,20 @@ pub fn select_on<V: 'static>(
         .justify_between()
         .hover(move |d| d.bg(look.hover))
         .child(SharedString::from(label))
-        // A drawn pop-up chevron, not a text glyph: its size mustn't ride on the UI font.
-        .child(
-            svg()
-                .path("icons/chevrons-up-down.svg")
-                .size(px(12.0))
-                .flex_none()
-                .text_color(t.secondary_text),
-        )
+        // macOS: a drawn pop-up chevron, not a text glyph (the system font's are tiny).
+        .map(|d| {
+            if crate::MAC_LOOK {
+                d.child(
+                    svg()
+                        .path("icons/chevrons-up-down.svg")
+                        .size(px(12.0))
+                        .flex_none()
+                        .text_color(t.secondary_text),
+                )
+            } else {
+                d.child(div().text_color(t.secondary_text).child("▾"))
+            }
+        })
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, _e, window, cx| {
@@ -181,14 +187,20 @@ pub fn select_on<V: 'static>(
             let lit = state.hl.or(selected) == Some(i);
             div()
                 .id(SharedString::from(format!("{id}-opt-{i}")))
-                .mx_1()
-                .px_2()
                 .py_1p5()
-                .rounded_md()
                 .cursor_pointer()
                 .text_color(t.text)
-                // The accent, like a native menu's highlighted row.
-                .when(lit, |d| d.bg(t.primary).text_color(t.primary_text))
+                // macOS: the accent in an inset pill, like a native menu's highlighted row.
+                .map(|d| {
+                    if crate::MAC_LOOK {
+                        d.mx_1()
+                            .px_2()
+                            .rounded_md()
+                            .when(lit, |d| d.bg(t.primary).text_color(t.primary_text))
+                    } else {
+                        d.px_3().when(lit, |d| d.bg(t.selected_bg))
+                    }
+                })
                 .child(SharedString::from(opt))
                 .on_hover(cx.listener(move |this, hovered: &bool, _w, cx| {
                     if *hovered {

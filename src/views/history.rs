@@ -635,12 +635,12 @@ impl Kyde {
             .overflow_y_scroll()
             .min_w(px(260.0))
             .p_1()
-            // The same panel a context menu has.
-            .bg(t.bg_mid)
+            // macOS: the same panel a context menu has.
+            .bg(if ui::MAC_LOOK { t.bg_mid } else { t.panel_bg })
             .border_1()
             .border_color(t.divider)
             .rounded_md()
-            .shadow_lg()
+            .when(ui::MAC_LOOK, gpui::Styled::shadow_lg)
             .font_family(ui)
             .text_size(px(t.ui_font_size))
             // Clicks inside the menu must not fall through to the backdrop (which closes).
@@ -1004,12 +1004,10 @@ impl Kyde {
         // Same caret column as the file trees (`ui::tree::item`): a triangle for folders, an
         // empty spacer for branches so their icons line up under the folder icons.
         let caret = |expanded: Option<bool>| {
-            div()
-                .w(px(16.0))
-                .flex_none()
-                .flex()
-                .items_center()
-                .when_some(expanded, |d, open| {
+            let caret = div().w(px(16.0)).flex_none();
+            if ui::MAC_LOOK {
+                // A drawn chevron, not a text glyph: the system font's arrows are tiny.
+                caret.flex().items_center().when_some(expanded, |d, open| {
                     d.child(
                         svg()
                             .path(if open {
@@ -1021,6 +1019,14 @@ impl Kyde {
                             .text_color(t.line_number),
                     )
                 })
+            } else {
+                caret
+                    .text_color(t.line_number)
+                    .text_size(px(t.ui_font_size + 5.0))
+                    .when_some(expanded, |d, open| {
+                        d.child(if open { "▾" } else { "▸" })
+                    })
+            }
         };
         let head = row(("hist-br-head", 0), rev == "HEAD", 0)
             .child(caret(None))
