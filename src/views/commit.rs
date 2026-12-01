@@ -316,7 +316,12 @@ impl Kyde {
             .gap(px(theme::FRAME_GAP))
             .w(px(self.browse.tree_width))
             .flex_none()
-            .h_full()
+            // Over the system sidebar it runs under the status bar's row to the window's
+            // bottom (stretched by its row, so the negative margin lengthens it).
+            .map(|d| match self.glass_side_drop(cx) {
+                drop if drop > 0.0 => d.mb(px(-drop)),
+                _ => d.h_full(),
+            })
             .child(list_island)
             .child(self.render_commit_bar(cx))
             .into_any_element()

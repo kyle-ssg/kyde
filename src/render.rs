@@ -210,7 +210,12 @@ impl Render for Kyde {
             .w(px(RAIL_W))
             // Fixed-width: never let a wide editor (many tabs) shrink the rail via flex.
             .flex_none()
-            .h_full()
+            // Full height — and, over the system sidebar, on down under the status bar's row
+            // (stretched by its row rather than sized, so the negative margin lengthens it).
+            .map(|d| match self.glass_side_drop(cx) {
+                drop if drop > 0.0 => d.mb(px(-drop)),
+                _ => d.h_full(),
+            })
             // Align the first button with the top of the island (same inset as `body`'s pt),
             // and a matching bottom inset so the bottom-pinned terminal toggle sits symmetric.
             .pt(px(theme::FRAME_GAP))
@@ -642,6 +647,17 @@ impl Render for Kyde {
 }
 
 impl Kyde {
+    /// How far the rail and a side panel reach below the main row: over the system sidebar,
+    /// under the status bar's row to the window's bottom (the bar itself keeps to the solid
+    /// side), so the sidebar isn't cut short by an empty strip. 0 elsewhere.
+    pub(crate) fn glass_side_drop(&self, cx: &App) -> f32 {
+        if chrome::glass_on(cx) && self.mode != Mode::Agents {
+            chrome::STATUS_BAR_H
+        } else {
+            0.0
+        }
+    }
+
     /// Where the window's glass left side ends and its solid content begins (x): the right
     /// edge of the current view's side panel, or of the rail where there's none. `None`
     /// without the glass frame.

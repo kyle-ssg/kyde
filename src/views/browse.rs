@@ -472,7 +472,12 @@ impl Kyde {
         .relative()
         .w(px(self.browse.tree_width))
         .flex_none()
-        .h_full()
+        // Over the system sidebar it runs under the status bar's row to the window's bottom
+        // (stretched by its row, so the negative margin lengthens it).
+        .map(|d| match self.glass_side_drop(cx) {
+            drop if drop > 0.0 => d.mb(px(-drop)),
+            _ => d.h_full(),
+        })
         .py_1()
         .bg(chrome::side_fill(cx))
         .rounded(px(theme::ISLAND_RADIUS))

@@ -162,6 +162,9 @@ pub(crate) fn side_fill(cx: &gpui::App) -> gpui::Rgba {
     }
 }
 
+/// Height the status bar takes at the window's bottom: its row and the margin under it.
+pub(crate) const STATUS_BAR_H: f32 = 28.0 + 6.0;
+
 /// Height of a modal window's own title strip (client-side decorations only).
 pub(crate) const MODAL_STRIP_H: f32 = 34.0;
 

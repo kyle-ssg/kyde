@@ -192,9 +192,14 @@ impl Kyde {
             .items_center()
             .justify_between()
             .gap_2()
-            .h(px(28.0))
+            .h(px(chrome::STATUS_BAR_H - 6.0))
             .mb(px(6.0))
             .px_2()
+            // Over the system sidebar it belongs to the solid side, like the title row: the
+            // sidebar runs under its row to the window's bottom (`glass_side_drop`).
+            .when_some(self.glass_seam(self.agents_only(), cx), |d, x| {
+                d.pl(px(x + theme::FRAME_GAP))
+            })
             // Joins the surrounding chrome: bare on the frame, no separating border.
             .font_family(ui)
             // Same size as the file-tree rows.
