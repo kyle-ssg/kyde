@@ -504,7 +504,7 @@ impl Kyde {
             let r = cx
                 .background_executor()
                 .spawn(async move {
-                    let _ = std::fs::create_dir_all(kyde_config::agents::agents_dir());
+                    let _ = kyde_config::agents::make_agents_dir();
                     kyde_config::claude_hooks::apply(
                         &kyde_config::claude_hooks::settings_path(),
                         on,
@@ -2649,7 +2649,7 @@ impl Kyde {
         let id = crate::agents::tab_id();
         // The Claude Code hook (see `kyde_config::claude_hooks`) reports this tab's state into
         // its state file; agents can find themselves by id.
-        let _ = std::fs::create_dir_all(kyde_config::agents::agents_dir());
+        let _ = kyde_config::agents::make_agents_dir();
         if let Some(text) = brief {
             // Long before the first prompt is typed. If the agent moves out, Claude Code's
             // worktree mustn't make this checkout read as dirty.
@@ -3223,7 +3223,7 @@ impl Kyde {
             .spawn(async move {
                 let path = crate::agents::done_path();
                 let tmp = path.with_extension("json.tmp");
-                let _ = std::fs::create_dir_all(kyde_config::agents::agents_dir());
+                let _ = kyde_config::agents::make_agents_dir();
                 if std::fs::write(&tmp, json).is_ok() {
                     let _ = std::fs::rename(&tmp, &path);
                 }
@@ -4214,8 +4214,8 @@ impl Kyde {
             }
             return;
         };
-        // Its shell still runs the agent (else zsh would run the pasted lines), and its state
-        // file still says it's free — both read off the UI thread.
+        // Its agent still holds the terminal (else a shell would run the pasted lines), and its
+        // state file still says it's free — both read off the UI thread.
         let (id, pid) = (tab.id.clone(), tab.view.read(cx).shell_pid());
         if let Some(fb) = self.agents.feedback.get_mut(wt) {
             fb.checking = true;
@@ -4226,7 +4226,7 @@ impl Kyde {
             let (alive, hook) = cx
                 .background_executor()
                 .spawn(async move {
-                    let alive = pid != 0 && !crate::agents::shell_is_idle(pid);
+                    let alive = crate::agents::holds_terminal(pid);
                     let hook = std::fs::read_to_string(state)
                         .ok()
                         .and_then(|s| crate::agents::parse_hook(&s))
@@ -5446,6 +5446,11 @@ impl Kyde {
             .on_action(cx.listener(|this, _: &crate::AgentScrollback, _w, cx| {
                 this.agents_scrollback_visible(cx);
             }))
+            .on_action(
+                cx.listener(|this, _: &crate::AgentClearConversation, _w, cx| {
+                    this.agents_clear_conversation_visible(cx);
+                }),
+            )
             .on_action(cx.listener(|this, _: &crate::AgentToggleSidebar, _w, cx| {
                 this.agents.sidebar_hidden = !this.agents.sidebar_hidden;
                 this.agents.focus_pending = true;
@@ -10747,6 +10752,40 @@ impl Kyde {
             })
         {
             self.agents_open_scrollback(&view, cx);
+        }
+        #[cfg(not(feature = "terminal"))]
+        let _ = cx;
+    }
+
+    /// Hand the tab on screen's Claude Code `/clear` (⌘⌥K): a new conversation in the same tab.
+    /// Only while it can take a command: sent mid-turn it would wait behind the turn, and
+    /// otherwise it would land in a dialog or on the end of a draft. Then the note says why.
+    fn agents_clear_conversation_visible(&mut self, cx: &mut Context<Self>) {
+        #[cfg(feature = "terminal")]
+        {
+            let Some((wt, i)) = self.agents_visible_tab().map(|(w, i)| (w.to_path_buf(), i)) else {
+                return;
+            };
+            let Some(t) = self.agents.tabs.get(&wt).and_then(|g| g.tabs.get(i)) else {
+                return;
+            };
+            if !t.agent || matches!(t.hook, Some((crate::agents::Hook::Ended, _))) {
+                return;
+            }
+            let why = if t.shown == AgentState::Working {
+                Some("Claude is working (Esc stops it)")
+            } else {
+                self.agents_send_blocker(&wt, &t.id.clone(), cx)
+            };
+            if let Some(why) = why {
+                self.agents.note = Some(format!("/clear not sent: {why}"));
+                cx.notify();
+                return;
+            }
+            let view = t.view.clone();
+            view.update(cx, |v, cx| v.submit_prompt("/clear", true, cx));
+            self.agents.focus_pending = true;
+            cx.notify();
         }
         #[cfg(not(feature = "terminal"))]
         let _ = cx;

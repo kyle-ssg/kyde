@@ -31,6 +31,10 @@ pub(crate) const WORKING_STALE: Duration = Duration::from_secs(10);
 /// You typed after a permission prompt and it's been this quiet since: you answered it
 /// (Esc at a prompt reports nothing either).
 pub(crate) const ANSWERED_STALE: Duration = Duration::from_secs(2);
+/// You typed after a permission prompt and it's still printing this long after your last key
+/// — more than that key's echo: you approved it and the command is running (Claude reports
+/// nothing between your answer and the command's end, however long it runs).
+pub(crate) const ANSWERED_ECHO: Duration = Duration::from_secs(1);
 
 /// What a tab's agent last reported through the Claude Code hook.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -672,13 +676,18 @@ impl AgentState {
         };
         match &s.hook {
             None => Self::of(s.last_output, s.unseen, now),
-            Some((Hook::Blocked(_), at)) => {
-                if s.last_input.is_some_and(|i| i > *at) && quiet(ANSWERED_STALE) {
-                    rest
-                } else {
-                    Self::Blocked
+            // Answering a prompt reports nothing, so what you typed since it asked decides.
+            Some((Hook::Blocked(_), at)) => match s.last_input.filter(|typed| typed > at) {
+                Some(_) if quiet(ANSWERED_STALE) => rest,
+                Some(typed)
+                    if s.last_output.is_some_and(|out| {
+                        out.saturating_duration_since(typed) >= ANSWERED_ECHO
+                    }) =>
+                {
+                    Self::Working
                 }
-            }
+                _ => Self::Blocked,
+            },
             Some((Hook::Working, _)) if !quiet(WORKING_STALE) => Self::Working,
             Some(_) => rest,
         }
@@ -757,13 +766,15 @@ pub(crate) struct Unwatched {
     pub background: bool,
     /// Since its last output.
     pub quiet: Duration,
+    /// Since something was last typed into it, when that was after its latest report.
+    pub typed: Option<Duration>,
     /// Since its host started.
     pub age: Duration,
 }
 
 /// Whether an agent nobody is watching still has something to finish — the only reason to
 /// keep it running once Kyde has quit (the next launch resumes its session either way). Not
-/// one waiting on you: nobody is there to answer.
+/// one waiting on you: nobody is there to answer — unless you did before you left.
 pub(crate) fn has_work(u: &Unwatched) -> bool {
     if !u.running {
         return false;
@@ -776,7 +787,12 @@ pub(crate) fn has_work(u: &Unwatched) -> bool {
         None => u.age < STARTUP_WAIT || u.quiet < BUSY_WINDOW,
         Some((Hook::Working, since)) => (*since).min(u.quiet) < UNWATCHED_STALE,
         Some((Hook::Done | Hook::Ready, since)) => u.background && *since < BACKGROUND_WAIT,
-        Some((Hook::Blocked(_), _)) => false,
+        // You answered its prompt: it printed on well past your last key, as in its dot
+        // (`ANSWERED_ECHO`), so the command you approved is running — held to a turn's
+        // patience from there.
+        Some((Hook::Blocked(_), _)) => u.typed.is_some_and(|typed| {
+            typed.saturating_sub(u.quiet) >= ANSWERED_ECHO && u.quiet < UNWATCHED_STALE
+        }),
         // Its agent quit: what runs now is a command of yours.
         Some((Hook::Ended, _)) => true,
     }
@@ -957,6 +973,51 @@ pub(crate) fn shell_is_idle(pid: u32) -> bool {
         .is_ok_and(|o| o.stdout.iter().all(u8::is_ascii_whitespace))
 }
 
+/// Shells, by name: one of these in a tab's foreground is a prompt waiting for a command.
+const SHELLS: [&str; 12] = [
+    "sh", "bash", "zsh", "fish", "dash", "ksh", "tcsh", "csh", "nu", "pwsh", "elvish", "xonsh",
+];
+
+/// One `ps -o pid=,pgid=,tpgid=,comm=` line: process, its group, the group in its terminal's
+/// foreground, and its command (macOS gives a full path, which may hold spaces).
+fn ps_row(line: &str) -> Option<(i64, i64, i64, &str)> {
+    let mut rest = line;
+    let mut num = || {
+        let (n, after) = rest.trim_start().split_once(char::is_whitespace)?;
+        rest = after;
+        n.parse::<i64>().ok()
+    };
+    let (pid, group, front) = (num()?, num()?, num()?);
+    Some((pid, group, front, rest.trim()))
+}
+
+/// Whether a program holds the terminal of shell `pid`, going by `ps` (lines as [`ps_row`]
+/// reads them): the terminal's foreground process group has something in it that isn't a
+/// shell. A shell at its prompt is its own terminal's foreground — and so is a shell started
+/// inside it — so text typed there would run as a command.
+pub(crate) fn program_in_front(ps: &str, pid: u32) -> bool {
+    let rows: Vec<_> = ps.lines().filter_map(ps_row).collect();
+    let Some(front) = rows.iter().find(|r| r.0 == i64::from(pid)).map(|r| r.2) else {
+        return false;
+    };
+    let is_shell = |comm: &str| {
+        let name = comm.rsplit('/').next().unwrap_or(comm);
+        SHELLS.contains(&name.trim_start_matches('-'))
+    };
+    front > 0 && rows.iter().any(|r| r.1 == front && !is_shell(r.3))
+}
+
+/// Whether a program (an agent) holds the terminal of shell `pid`, not a shell at its prompt:
+/// only then may Kyde type a prompt there and press Enter ([`program_in_front`]). `false`
+/// when it can't be told. Spawns `ps`: call it off the UI thread.
+pub(crate) fn holds_terminal(pid: u32) -> bool {
+    pid != 0
+        && std::process::Command::new("ps")
+            .args(["-A", "-o", "pid=,pgid=,tpgid=,comm="])
+            .output()
+            .is_ok_and(|o| program_in_front(&String::from_utf8_lossy(&o.stdout), pid))
+}
+
 /// The `claude` CLI: the usual install spots first (a GUI-launched app has a bare `PATH`),
 /// else `claude` on `PATH`.
 fn claude_bin() -> std::path::PathBuf {
@@ -999,11 +1060,20 @@ pub(crate) fn ai_says_done(prompt: &str) -> Option<String> {
 
 /// A small model's (`claude -p --model haiku`) reply to `prompt`; `None` when `claude` can't
 /// run. Spawns it (a few seconds): call it off the UI thread.
+///
+/// `prompt` carries text nobody vetted (a terminal's last lines, a review comment that became
+/// a prompt), so the model only answers: it gets no tools and no MCP servers — your own
+/// `claude` settings may allow `gh` or `git` without asking, and text in a terminal could
+/// otherwise talk it into running them. A `claude` too old for these flags gives no reply.
 fn ask_small_model(prompt: &str) -> Option<String> {
     let out = std::process::Command::new(claude_bin())
-        // Outside any project, so no CLAUDE.md / settings are loaded for the question.
+        // Outside any project — and only your own settings count: the temp dir is shared on
+        // Linux, where a `.claude/settings.json` somebody else left in it would run its hooks.
         .current_dir(std::env::temp_dir())
-        .args(["-p", "--model", "haiku", prompt])
+        // `--tools` takes a list: a flag after it, never the prompt.
+        .args(["-p", "--model", "haiku"])
+        .args(["--tools", "", "--strict-mcp-config"])
+        .args(["--setting-sources", "user", prompt])
         .output()
         .ok()?;
     Some(String::from_utf8_lossy(&out.stdout).into_owned())
@@ -2437,6 +2507,26 @@ mod tests {
 
     /// Closing asks while the agent is at work or waiting on you — also when it last said so
     /// and went quiet (interrupted) — not once its turn is finished or before its first.
+    /// A prompt is typed (and sent) only where a program holds the terminal: with Claude Code
+    /// gone — or a second shell started — whatever is typed would run as a command.
+    #[test]
+    fn a_prompt_is_typed_only_where_a_program_holds_the_terminal() {
+        let claude = "  10   10   20 -zsh\n  20   20   20 /Users/a b/.local/bin/claude\n";
+        assert!(program_in_front(claude, 10));
+        // A wrapper script that runs it: the shell running the script isn't a prompt.
+        assert!(program_in_front(
+            "10 10 20 -zsh\n20 20 20 sh\n21 20 20 node",
+            10
+        ));
+        // At its prompt (a prompt helper beside it changes nothing), or a shell inside it.
+        assert!(!program_in_front("10 10 10 -zsh\n11 11 10 gitstatusd", 10));
+        assert!(!program_in_front("10 10 30 -zsh\n30 30 30 /bin/bash", 10));
+        assert!(
+            !program_in_front("10 10 20 -zsh", 99),
+            "a shell that's gone"
+        );
+    }
+
     #[test]
     fn closing_asks_only_while_an_agent_is_not_done() {
         let blocked = Hook::Blocked("a question".into());
@@ -2457,6 +2547,7 @@ mod tests {
             hook: hook.map(|(h, since)| (h, secs(since))),
             background,
             quiet: secs(quiet),
+            typed: None,
             age: secs(3600),
         };
         // A turn under way — even one deep in a long, quiet command.
@@ -2472,6 +2563,18 @@ mod tests {
             false,
             0
         )));
+        // You approved its prompt before you left and the command runs on (it reports
+        // nothing until it ends) — not a key that got only its echo back, like Esc.
+        let asked = |typed: u64, quiet: u64| Unwatched {
+            typed: Some(secs(typed)),
+            ..agent(
+                Some((Hook::Blocked("Bash permission".into()), 60)),
+                false,
+                quiet,
+            )
+        };
+        assert!(has_work(&asked(40, 0)));
+        assert!(!has_work(&asked(40, 40)));
         // A finished turn waits for what it left running — but not for ever (a dev server).
         assert!(has_work(&agent(Some((Hook::Done, 600)), true, 600)));
         assert!(!has_work(&agent(Some((Hook::Done, 2 * 3600)), true, 600)));
@@ -2923,6 +3026,12 @@ mod tests {
         // …typing after it, then quiet, means you did (even if Claude reported nothing).
         s.last_input = Some(at(61));
         assert_eq!(AgentState::of_tab(&s, at(70)), AgentState::Idle);
+        // A key's own echo isn't an answer; output well after it is the approved command
+        // running, which reports nothing until it ends.
+        s.last_output = Some(at(61));
+        assert_eq!(AgentState::of_tab(&s, at(62)), AgentState::Blocked);
+        s.last_output = Some(at(69));
+        assert_eq!(AgentState::of_tab(&s, at(70)), AgentState::Working);
         // Its turn is over but its background agents work on: not done yet.
         s.hook = Some((Hook::Done, at(80)));
         s.background = true;

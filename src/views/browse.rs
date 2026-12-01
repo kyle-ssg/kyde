@@ -49,20 +49,17 @@ impl Kyde {
         } else {
             let image = self.browse.open_path.clone().filter(|p| is_image(p));
             let editor_area = if let Some(rel) = &image {
-                // Inline image preview, centered, scaled to fit the pane.
+                // Inline image preview, scaled to fit the pane until it's zoomed. `min_*_0`:
+                // the pane takes the room there is, not the picture's own size.
                 let abs = self
                     .repo_root
                     .as_ref()
                     .map_or_else(|| rel.clone(), |r| r.join(rel));
                 div()
-                    .id("image-scroll")
-                    .overflow_scroll()
                     .flex_1()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .p_4()
-                    .child(img(abs).max_w_full().max_h_full())
+                    .min_w_0()
+                    .min_h_0()
+                    .child(self.render_image_preview(ImagePane::Browse, abs, window, cx))
                     .into_any_element()
             } else if self
                 .browse
@@ -704,11 +701,11 @@ impl Kyde {
             // from disk. Repo-relative files go through the repo's working tree when this is
             // a git repo, else straight from disk under the project root (non-git Browse).
             let content = if rel.is_absolute() {
-                std::fs::read_to_string(&rel).unwrap_or_default()
+                git::read_file_text(&rel).unwrap_or_default()
             } else if let Some(repo) = self.repo() {
                 repo.working_content(&rel).ok().unwrap_or_default()
             } else if let Some(root) = self.repo_root.as_ref() {
-                std::fs::read_to_string(root.join(&rel)).unwrap_or_default()
+                git::read_file_text(root.join(&rel)).unwrap_or_default()
             } else {
                 String::new()
             };
@@ -820,7 +817,7 @@ impl Kyde {
             .repo_root
             .as_ref()
             .map_or_else(|| rel.clone(), |r| r.join(&rel));
-        let Ok(bytes) = std::fs::read(&abs) else {
+        let Ok(bytes) = git::read_file(&abs) else {
             self.font_preview = None;
             return;
         };
@@ -1109,7 +1106,7 @@ impl Kyde {
                             (Some(r), false) => r.join(&target),
                             (None, false) => continue,
                         };
-                        let Ok(text) = std::fs::read_to_string(&abs) else {
+                        let Ok(text) = git::read_file_text(&abs) else {
                             continue;
                         };
                         // Index under the TARGET file's own language (same
