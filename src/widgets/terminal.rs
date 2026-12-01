@@ -256,6 +256,10 @@ pub struct TerminalView {
     /// The link under the mouse while ⌘ (Ctrl off macOS) is held: drawn underlined, with
     /// a pointing hand, so you can see a click will open it.
     link: Option<Link>,
+    /// File paths a link broken short of the grid's edge would spell, read on down the rows
+    /// under it (see [`broken_short`]): whether each was on disk, and when that was last
+    /// looked up — off the UI thread, by [`Self::look_up`].
+    on_disk: std::collections::HashMap<String, (bool, Instant)>,
 }
 
 /// A link in the grid: the columns it spans on each row it's on — more than one when it
@@ -659,6 +663,7 @@ impl TerminalView {
             selecting: false,
             menu_at: None,
             link: None,
+            on_disk: std::collections::HashMap::new(),
             shift: 0,
             anchor_bottom: false,
             pid,
@@ -1718,7 +1723,7 @@ impl TerminalView {
             .collect();
         let scan: Vec<(&[char], bool)> = rows.iter().map(|(c, w)| (c.as_slice(), *w)).collect();
         let row = usize::try_from(p.line.0 - top.0).ok()?;
-        let (pieces, target) = link_in(&scan, row, at)?;
+        let (pieces, target) = link_in(&scan, row, at, &mut |path| self.was_on_disk(path))?;
         Some(Link {
             rows: pieces
                 .into_iter()
@@ -1726,6 +1731,60 @@ impl TerminalView {
                 .collect(),
             target,
         })
+    }
+
+    /// Whether `path` was on disk when last looked up (`false` until it has been).
+    fn was_on_disk(&self, path: &str) -> bool {
+        self.on_disk.get(path).is_some_and(|(found, _)| *found)
+    }
+
+    /// Whether `path` needs looking up: never was, or not since [`ON_DISK_FRESH`] ago.
+    fn stale_on_disk(&self, path: &str, now: Instant) -> bool {
+        self.on_disk
+            .get(path)
+            .is_none_or(|(_, at)| now.duration_since(*at) >= ON_DISK_FRESH)
+    }
+
+    /// Look `paths` up on disk, off the UI thread, and repaint if any came or went. Until
+    /// the answer is in each keeps the one it had, so a link doesn't flicker as it's checked.
+    fn look_up(&mut self, paths: Vec<String>, cx: &mut Context<Self>) {
+        if paths.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        if self.on_disk.len() > ON_DISK_MAX {
+            self.on_disk
+                .retain(|_, (_, at)| now.duration_since(*at) < ON_DISK_FRESH);
+        }
+        for path in &paths {
+            let found = self.was_on_disk(path);
+            self.on_disk.insert(path.clone(), (found, now));
+        }
+        let found = cx.background_executor().spawn(async move {
+            paths
+                .into_iter()
+                .map(|path| {
+                    let found = path_on_disk(&path);
+                    (path, found)
+                })
+                .collect::<Vec<_>>()
+        });
+        cx.spawn(async move |this, cx| {
+            let found = found.await;
+            let _ = this.update(cx, |this, cx| {
+                let mut changed = false;
+                for (path, found) in found {
+                    if let Some(known) = this.on_disk.get_mut(&path) {
+                        changed |= known.0 != found;
+                        known.0 = found;
+                    }
+                }
+                if changed {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// Follow the link under the mouse while ⌘ is `held`, repainting only when it changes.
@@ -1741,6 +1800,20 @@ impl TerminalView {
 /// How many rows above and below the one under the mouse a wrapped link is followed onto.
 const LINK_REACH: i32 = 48;
 
+/// How many rows under its own a link broken short of the grid's edge is followed onto.
+const BROKEN_ROWS: usize = 3;
+
+/// How long a disk lookup for such a link stands before it's made again (while it's drawn).
+const ON_DISK_FRESH: Duration = Duration::from_secs(5);
+
+/// Lookups kept before the ones gone stale are dropped.
+const ON_DISK_MAX: usize = 2048;
+
+/// Whether the file a link's text names is on disk. Blocking IO — run it off the UI thread.
+fn path_on_disk(text: &str) -> bool {
+    matches!(Target::parse(text), Target::File { path, .. } if path.exists())
+}
+
 /// A run of grid rows as the link scan sees them: each row's chars, and whether the
 /// terminal wrapped it onto the next (alacritty's `WRAPLINE` on its last cell).
 type ScanRows<'a> = [(&'a [char], bool)];
@@ -1753,9 +1826,14 @@ type Pieces = Vec<(usize, std::ops::Range<usize>)>;
 type Part = (usize, usize, std::ops::Range<usize>);
 
 /// The link covering char `col` of row `at` in `rows` — the columns it covers on each row,
-/// and where it goes.
-fn link_in(rows: &ScanRows, at: usize, col: usize) -> Option<(Pieces, Target)> {
-    let pieces = row_links(rows)
+/// and where it goes. `on_disk` as for [`row_links`].
+fn link_in(
+    rows: &ScanRows,
+    at: usize,
+    col: usize,
+    on_disk: &mut dyn FnMut(&str) -> bool,
+) -> Option<(Pieces, Target)> {
+    let pieces = row_links(rows, on_disk)
         .into_iter()
         .find(|p| p.iter().any(|(r, c)| *r == at && c.contains(&col)))?;
     let text: String = pieces
@@ -1767,8 +1845,10 @@ fn link_in(rows: &ScanRows, at: usize, col: usize) -> Option<(Pieces, Target)> {
 
 /// Every link in `rows` (see [`link_spans`]). One that goes on over a row's edge is taken
 /// whole: where the terminal wrapped it, and where an app broke it onto the next row with a
-/// newline of its own (Claude Code's sign-in URL) — see [`run_on`].
-fn row_links(rows: &ScanRows) -> Vec<Pieces> {
+/// newline of its own (Claude Code's sign-in URL) — see [`run_on`], and [`broken_short`] for
+/// a file path broken short of the edge, which is taken whole when `on_disk` says the path
+/// it then spells is there.
+fn row_links(rows: &ScanRows, on_disk: &mut dyn FnMut(&str) -> bool) -> Vec<Pieces> {
     let mut out = Vec::new();
     // The rows joined into one line, and each one's part of it.
     let mut line: Vec<char> = Vec::new();
@@ -1786,20 +1866,33 @@ fn row_links(rows: &ScanRows) -> Vec<Pieces> {
         while let Some(&(next, _)) = rows.get(r + 1) {
             let cols = if rows[r].1 {
                 begins = None;
-                0..next.len()
+                Some(0..next.len())
+            } else if line.last().is_some_and(|&c| url_char(c)) {
+                begins = begins.or_else(|| link_start(&line).and_then(|at| column_of(at, &parts)));
+                begins.and_then(|col| run_on(col, next))
             } else {
-                if !line.last().is_some_and(|&c| url_char(c)) {
-                    break;
-                }
-                begins = begins.or_else(|| link_begins(&line, &parts));
-                match begins.and_then(|col| run_on(col, next)) {
-                    Some(cols) => cols,
-                    None => break,
-                }
+                None
             };
-            parts.push((line.len(), r + 1, cols.clone()));
-            line.extend_from_slice(&next[cols]);
-            r += 1;
+            if let Some(cols) = cols {
+                parts.push((line.len(), r + 1, cols.clone()));
+                line.extend_from_slice(&next[cols]);
+                r += 1;
+                continue;
+            }
+            let Some((end, more)) = broken_short(&line, &parts, &rows[r + 1..], on_disk) else {
+                break;
+            };
+            // The blank after the path goes, so it reads on into the rows under it.
+            line.truncate(end);
+            if let Some((at, _, cols)) = parts.last_mut() {
+                cols.end = cols.start + end - *at;
+            }
+            for cols in more {
+                r += 1;
+                parts.push((line.len(), r, cols.clone()));
+                line.extend_from_slice(&rows[r].0[cols]);
+            }
+            begins = None;
         }
         // Every link has a `/` in it; most lines have none, and skip the scan.
         if line.contains(&'/') {
@@ -1820,16 +1913,76 @@ fn row_links(rows: &ScanRows) -> Vec<Pieces> {
     out
 }
 
-/// The column (in its row) where the link `line` ends in begins — `line` being rows joined,
-/// as `parts` places them — or `None` when its last word isn't a link.
-fn link_begins(line: &[char], parts: &[Part]) -> Option<usize> {
+/// Where in `line` the link it ends in begins, or `None` when its last word isn't a link.
+fn link_start(line: &[char]) -> Option<usize> {
     let word = line
         .iter()
         .rposition(|c| c.is_whitespace())
         .map_or(0, |p| p + 1);
-    let begins = word + link_spans(&line[word..]).next()?.start;
-    let (at, _, cols) = parts.iter().rfind(|(at, ..)| *at <= begins)?;
-    Some(cols.start + begins - at)
+    Some(word + link_spans(&line[word..]).next()?.start)
+}
+
+/// The column (in its row) of char `at` of `line` — `line` being rows joined, as `parts`
+/// places them.
+fn column_of(at: usize, parts: &[Part]) -> Option<usize> {
+    let (from, _, cols) = parts.iter().rfind(|(from, ..)| *from <= at)?;
+    Some(cols.start + at - from)
+}
+
+/// A file path `line` ends in that an app broke onto the rows `below` short of the grid's
+/// edge: where `line` ends without the blank after it, and the columns of each row below
+/// that carry the path on. Claude Code breaks a long path at the width the pane has as it
+/// prints, and what's printed stays that wide when the pane grows — so nothing on the grid
+/// tells such a path from one with a word under it. The disk does: the rows are taken when
+/// the path they then spell is `on_disk` — the most rows that do, up to [`BROKEN_ROWS`].
+/// Each begins no further in than the path did, and holds only more of it — but the last,
+/// which may go on with other text (taken too, so the links in it are still found).
+fn broken_short(
+    line: &[char],
+    parts: &[Part],
+    below: &ScanRows,
+    on_disk: &mut dyn FnMut(&str) -> bool,
+) -> Option<(usize, Vec<std::ops::Range<usize>>)> {
+    let end = line.iter().rposition(|c| !c.is_whitespace())? + 1;
+    // The row right over `below` is the one the path ends on.
+    if parts.last().is_none_or(|(at, ..)| *at >= end) {
+        return None;
+    }
+    let start = link_start(&line[..end])?;
+    if !matches!(line[start], '/' | '~') {
+        return None;
+    }
+    let begins = column_of(start, parts)?;
+    let mut path = line[start..end].to_vec();
+    let mut words = Vec::new();
+    let mut taken = 0;
+    for &(row, wrapped) in below.iter().take(BROKEN_ROWS) {
+        let Some(indent) = row.iter().position(|c| !c.is_whitespace()) else {
+            break;
+        };
+        if indent > begins {
+            break;
+        }
+        let word = indent
+            + row[indent..]
+                .iter()
+                .take_while(|c| !c.is_whitespace())
+                .count();
+        path.extend_from_slice(&row[indent..word]);
+        words.push(indent..word);
+        // As the scan will read it: without the punctuation around it.
+        let text: Option<String> = link_spans(&path).next().map(|s| path[s].iter().collect());
+        if text.is_some_and(|t| on_disk(&t)) {
+            taken = words.len();
+        }
+        if wrapped || row[word..].iter().any(|c| !c.is_whitespace()) {
+            break;
+        }
+    }
+    words.truncate(taken);
+    let last = words.last_mut()?;
+    last.end = below[taken - 1].0.len();
+    Some((end, words))
 }
 
 /// The columns of `next` that carry on a link that ran to the last column of the row above,
@@ -2919,7 +3072,15 @@ impl Element for TerminalElement {
             .iter()
             .map(|(r, w)| (&chars[r.clone()], *w))
             .collect();
-        for link in row_links(&scan) {
+        let now = Instant::now();
+        let mut ask: Vec<String> = Vec::new();
+        let mut on_disk = |path: &str| {
+            if view.stale_on_disk(path, now) {
+                ask.push(path.to_string());
+            }
+            view.was_on_disk(path)
+        };
+        for link in row_links(&scan, &mut on_disk) {
             for (row, cols) in link {
                 let at = row_cells[row].0.start;
                 for (_, color, _) in &mut cells[at + cols.start..at + cols.end] {
@@ -3045,7 +3206,10 @@ impl Element for TerminalElement {
 
         drop(term);
         let shift_u16 = u16::try_from(shift_rows).unwrap_or(0);
-        self.view.update(cx, |v, _| v.shift = shift_u16);
+        self.view.update(cx, |v, cx| {
+            v.shift = shift_u16;
+            v.look_up(ask, cx);
+        });
         Prepaint {
             lines,
             bg_quads,
@@ -3701,6 +3865,46 @@ mod tests {
         assert_eq!(heard, [150, 100, 90]);
     }
 
+    /// A path Claude Code broke onto the next row when the pane was narrower: once drawn,
+    /// the disk has been asked (off the UI thread) whether the two rows spell a file, and ⌘
+    /// over the second row takes the whole path.
+    #[cfg(unix)]
+    #[gpui::test]
+    fn cmd_over_a_path_broken_short_of_the_edge_takes_it_whole(cx: &mut gpui::TestAppContext) {
+        let dir = PathBuf::from(format!("/tmp/kyde-link-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("all-changes.png");
+        std::fs::write(&file, b"png").unwrap();
+        let text = file.to_string_lossy().into_owned();
+        let cut = text.len() - 8;
+
+        let (_host, ours) = std::os::unix::net::UnixStream::pair().unwrap();
+        let reader = ours.try_clone().unwrap();
+        let (view, vcx) = cx.add_window_view(|_w, cx| on_fake_host((ours, reader), cx));
+        view.update(vcx, |v, cx| {
+            let mut p: alacritty_terminal::vte::ansi::Processor =
+                alacritty_terminal::vte::ansi::Processor::new();
+            let out = format!("  {}\r\n  {}\r\n", &text[..cut], &text[cut..]);
+            p.advance(&mut *v.term.lock(), out.as_bytes());
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        let (bounds, (cw, ch)) = view.read_with(vcx, |v, _| (v.bounds.unwrap(), v.cell));
+        let at = bounds.origin + gpui::point(gpui::px(cw * 4.5), gpui::px(ch * 1.5));
+        vcx.simulate_mouse_move(at, None, gpui::Modifiers::secondary_key());
+        let link = view.read_with(vcx, |v, _| v.link.clone());
+        let _ = std::fs::remove_dir_all(&dir);
+        let link = link.expect("⌘ over the path's second row marks it");
+        assert_eq!(
+            link.target,
+            Target::File {
+                path: file,
+                line: None
+            }
+        );
+        assert_eq!(link.rows, [(Line(0), 2..2 + cut), (Line(1), 2..10)]);
+    }
+
     /// Holding ⌘ over a URL marks it as a link (underlined, pointing hand) — so it's plain
     /// a click will open it — and letting go of ⌘ unmarks it.
     #[cfg(unix)]
@@ -3983,7 +4187,7 @@ mod tests {
     fn link_in_finds_urls_and_file_paths_under_the_column() {
         let at = |line: &str, col| {
             let chars: Vec<char> = line.chars().collect();
-            link_in(&[(&chars, false)], 0, col).map(|(mut p, t)| (p.remove(0).1, t))
+            link_in(&[(&chars, false)], 0, col, &mut |_| false).map(|(mut p, t)| (p.remove(0).1, t))
         };
         let url = |u: &str| Target::Url(u.to_string());
         let file = |p: &str, line| Target::File {
@@ -4036,7 +4240,7 @@ mod tests {
         };
         let at = |rows: &[(Vec<char>, bool)], row, col| {
             let scan: Vec<(&[char], bool)> = rows.iter().map(|(c, w)| (&c[..], *w)).collect();
-            link_in(&scan, row, col)
+            link_in(&scan, row, col, &mut |_| false)
         };
         let url = |u: &str| Target::Url(u.to_string());
 
@@ -4078,10 +4282,67 @@ mod tests {
         }
     }
 
+    /// A file path an app broke short of the grid's edge — printed when the pane was
+    /// narrower — is taken whole when the path the rows spell is on disk, and left as it was
+    /// when it isn't: a path with a word under it looks just the same.
+    #[test]
+    fn link_in_joins_a_path_broken_short_of_the_edge_when_its_on_disk() {
+        let rows: Vec<Vec<char>> = [
+            "  /tmp/shots/all-cha",
+            "  nges.png",
+            "",
+            "  - /tmp/shots",
+            "    /vo-hero.png — see https://x.com/a",
+            "  /tmp/shots/a",
+            "  bcdefghijklm",
+            "  n.png",
+        ]
+        .iter()
+        .map(|r| format!("{r:<60}").chars().collect())
+        .collect();
+        let scan: Vec<(&[char], bool)> = rows.iter().map(|r| (&r[..], false)).collect();
+        let there = [
+            "/tmp/shots/all-changes.png",
+            "/tmp/shots",
+            "/tmp/shots/vo-hero.png",
+            "/tmp/shots/abcdefghijklmn.png",
+        ];
+        let at =
+            |row, col, disk: bool| link_in(&scan, row, col, &mut |p| disk && there.contains(&p));
+        let file = |p: &str| Target::File {
+            path: PathBuf::from(p),
+            line: None,
+        };
+
+        // Mid-word, from either row.
+        let whole = (vec![(0, 2..20), (1, 2..10)], file(there[0]));
+        assert_eq!(at(0, 5, true), Some(whole.clone()));
+        assert_eq!(at(1, 4, true), Some(whole));
+        // At a `/`, where each half reads as a path of its own, and with text after it —
+        // whose own link is still one.
+        assert_eq!(
+            at(4, 6, true),
+            Some((vec![(3, 4..14), (4, 4..16)], file(there[2])))
+        );
+        assert_eq!(
+            at(4, 30, true).map(|(_, t)| t),
+            Some(Target::Url("https://x.com/a".into()))
+        );
+        // Over three rows.
+        assert_eq!(at(7, 3, true).map(|(_, t)| t), Some(file(there[3])));
+
+        // Not on disk: the rows stay apart.
+        assert_eq!(
+            at(0, 5, false).map(|(_, t)| t),
+            Some(file("/tmp/shots/all-cha"))
+        );
+        assert_eq!(at(1, 4, false), None);
+    }
+
     /// Every drawn row is scanned for links each frame (see `prepaint`), joined onto the
     /// next where one runs over its edge; a screenful of long link-heavy rows, then one of a
-    /// single URL an app broke down every row, must stay cheap. Loose budget on purpose —
-    /// see CLAUDE.md.
+    /// single URL an app broke down every row, then one of paths broken short of the edge,
+    /// must stay cheap. Loose budget on purpose — see CLAUDE.md.
     #[test]
     fn perf_row_links() {
         let busy: Vec<char> = "see https://x.com/o/r/pull/491, (/Users/k/src/a.rs:42). a/b "
@@ -4095,13 +4356,20 @@ mod tests {
         let mut rows: Vec<(&[char], bool)> = vec![(&busy, false); 60];
         rows.push((&first, false));
         rows.extend(vec![(&more[..], false); 59]);
+        let short: Vec<char> = format!("{:<480}", "  /Users/k/src/long-na")
+            .chars()
+            .collect();
+        let tail: Vec<char> = format!("{:<480}", "  me.rs and more").chars().collect();
+        for _ in 0..30 {
+            rows.extend([(&short[..], false), (&tail[..], false)]);
+        }
         let t0 = Instant::now();
         let mut n = 0;
         for _ in 0..1_000 {
-            n += row_links(&rows).len();
+            n += row_links(&rows, &mut |p| p.ends_with("long-name.rs")).len();
         }
         let took = t0.elapsed();
-        assert_eq!(n, 1_000 * (60 * 16 + 1));
+        assert_eq!(n, 1_000 * (60 * 16 + 1 + 30));
         assert!(took < Duration::from_secs(2), "link scan took {took:?}");
     }
 
