@@ -2,8 +2,10 @@
 //! Git layer. Shells out to the `git` binary on a background-friendly API,
 //! exactly like Zed's `crates/git` (no libgit2). Pure Rust — compiles standalone.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Mutex, PoisonError};
 
 /// GitHub issues / pull requests via the `gh` CLI (the Agents view's Issues + PRs tabs).
 pub mod github;
@@ -898,19 +900,70 @@ impl Repo {
     }
 
     /// Whether everything this branch changed since it forked from `mainline` (e.g.
-    /// `origin/main`) is already there, file for file — a squash- or rebase-merged branch,
-    /// whose own commits git would still count as unpushed.
+    /// `origin/main`) is already there — a squash- or rebase-merged branch, whose own
+    /// commits git would still count as unpushed. It stays landed however far the mainline
+    /// moves on afterwards, in the files the branch touched too.
+    ///
+    /// The answer for a pair of commits is remembered: working it out can take a merge per
+    /// mainline commit tried, and the callers ask every few seconds.
     pub fn landed_on(&self, mainline: &str) -> bool {
-        let Ok(base) = git(&self.root, &["merge-base", "HEAD", mainline]) else {
+        static SEEN: Mutex<BTreeMap<String, bool>> = Mutex::new(BTreeMap::new());
+        let seen = || SEEN.lock().unwrap_or_else(PoisonError::into_inner);
+        let Ok(pair) = git(&self.root, &["rev-parse", "HEAD", mainline]) else {
             return false;
         };
-        let Ok(files) = git(&self.root, &["diff", "--name-only", base.trim(), "HEAD"]) else {
+        if let Some(&known) = seen().get(&pair) {
+            return known;
+        }
+        let Some(landed) = self.find_landing(mainline) else {
             return false;
         };
-        let mut args = vec!["diff", "--quiet", mainline, "HEAD", "--"];
-        args.extend(files.lines().filter(|l| !l.is_empty()));
-        // `--quiet` exits non-zero when the files differ.
-        args.len() == 5 || git(&self.root, &args).is_ok()
+        let mut seen = seen();
+        if seen.len() >= LANDED_REMEMBERED {
+            seen.clear();
+        }
+        seen.insert(pair, landed);
+        landed
+    }
+
+    /// [`Self::landed_on`], worked out. `None` when git couldn't say.
+    fn find_landing(&self, mainline: &str) -> Option<bool> {
+        let base = git(&self.root, &["merge-base", "HEAD", mainline]).ok()?;
+        let base = base.trim();
+        // `-z`: the paths as they are (unquoted), since they go back to git as pathspecs.
+        let files = git(&self.root, &["diff", "--name-only", "-z", base, "HEAD"]).ok()?;
+        let files: Vec<&str> = files.split('\0').filter(|f| !f.is_empty()).collect();
+        if files.is_empty() {
+            return Some(true);
+        }
+        // Every file it changed is the mainline's copy (`--quiet` exits non-zero otherwise).
+        let mut same = vec!["diff", "--quiet", mainline, "HEAD", "--"];
+        same.extend(&files);
+        if git(&self.root, &same).is_ok() {
+            return Some(true);
+        }
+        // Else the mainline moved on in those files. The branch landed if merging it into one
+        // of the mainline commits that touched them changes nothing there: that commit had
+        // it all, whatever came after. (No `merge-tree --write-tree` before git 2.38.)
+        let range = format!("{base}..{mainline}");
+        let mut log = vec!["log", "--first-parent", "--format=%H %T", &range, "--"];
+        log.extend(&files);
+        let log = git(&self.root, &log).ok()?;
+        // Newest first (it just landed), then from the oldest (it landed soon after it forked).
+        let mut commits = log.lines().filter_map(|l| l.split_once(' '));
+        let newest = commits.next();
+        let older: Vec<_> = commits.collect();
+        let has_it_all = |(commit, tree): (&str, &str)| {
+            git(&self.root, &["merge-tree", "--write-tree", commit, "HEAD"])
+                .is_ok_and(|merged| merged.lines().next() == Some(tree))
+        };
+        Some(
+            newest
+                .into_iter()
+                .chain(older.into_iter().rev())
+                .take(LANDING_TRIES)
+                .any(has_it_all),
+        )
     }
 
     /// How many commits HEAD has that `commit` doesn't — `0` when everything on this branch
@@ -1303,6 +1356,12 @@ pub fn read_file_text(path: impl AsRef<Path>) -> std::io::Result<String> {
     String::from_utf8(read_file(path)?)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
+
+/// The most mainline commits [`Repo::landed_on`] tries merging a branch into (a git process
+/// each) before it gives up and calls the branch not landed.
+const LANDING_TRIES: usize = 16;
+/// How many [`Repo::landed_on`] answers are remembered before they're dropped to start over.
+const LANDED_REMEMBERED: usize = 512;
 
 /// The `git log --format` fields every log parses (`parse_log_fields`): \x1f (unit
 /// separator) between fields, one commit per line (%s/%D are single-line).
@@ -2361,7 +2420,8 @@ mod tests {
     }
 
     /// A branch squash-merged into main still counts its commits as unpushed, but
-    /// `landed_on` sees every file it changed is already identical on main.
+    /// `landed_on` sees main has all of it — and still does once main moves on in the
+    /// files the branch changed.
     #[test]
     fn landed_on_spots_a_squash_merged_branch() {
         use std::fs;
@@ -2395,8 +2455,14 @@ mod tests {
         g(&work, &["checkout", "feature"]);
         assert!(repo.landed_on("main"));
 
+        // Main moving on in a file the branch changed doesn't un-land it.
+        g(&work, &["checkout", "main"]);
+        commit("b.txt", "new\nand more on main\n");
+        g(&work, &["checkout", "feature"]);
+        assert!(repo.landed_on("main"), "main still has all of it");
+
         // New work on the branch isn't on main.
-        commit("b.txt", "more\n");
+        commit("a.txt", "3\n");
         assert!(!repo.landed_on("main"));
         let _ = fs::remove_dir_all(&work);
     }
