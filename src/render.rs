@@ -658,6 +658,16 @@ impl Kyde {
         }
     }
 
+    /// The same for a side panel inside the body, which also takes back the body's bottom
+    /// gap: it has no island to float there, so its own padding is all that's under it —
+    /// the same space as beside it.
+    pub(crate) fn glass_panel_drop(&self, cx: &App) -> f32 {
+        match self.glass_side_drop(cx) {
+            drop if drop > 0.0 => drop + theme::FRAME_GAP,
+            _ => 0.0,
+        }
+    }
+
     /// Where the window's glass left side ends and its solid content begins (x): the right
     /// edge of the current view's side panel, or of the rail where there's none. `None`
     /// without the glass frame.
