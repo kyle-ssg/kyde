@@ -5446,6 +5446,11 @@ impl Kyde {
             .on_action(cx.listener(|this, _: &crate::AgentScrollback, _w, cx| {
                 this.agents_scrollback_visible(cx);
             }))
+            .on_action(
+                cx.listener(|this, _: &crate::AgentClearConversation, _w, cx| {
+                    this.agents_clear_conversation_visible(cx);
+                }),
+            )
             .on_action(cx.listener(|this, _: &crate::AgentToggleSidebar, _w, cx| {
                 this.agents.sidebar_hidden = !this.agents.sidebar_hidden;
                 this.agents.focus_pending = true;
@@ -10747,6 +10752,40 @@ impl Kyde {
             })
         {
             self.agents_open_scrollback(&view, cx);
+        }
+        #[cfg(not(feature = "terminal"))]
+        let _ = cx;
+    }
+
+    /// Hand the tab on screen's Claude Code `/clear` (⌘⌥K): a new conversation in the same tab.
+    /// Only while it can take a command: sent mid-turn it would wait behind the turn, and
+    /// otherwise it would land in a dialog or on the end of a draft. Then the note says why.
+    fn agents_clear_conversation_visible(&mut self, cx: &mut Context<Self>) {
+        #[cfg(feature = "terminal")]
+        {
+            let Some((wt, i)) = self.agents_visible_tab().map(|(w, i)| (w.to_path_buf(), i)) else {
+                return;
+            };
+            let Some(t) = self.agents.tabs.get(&wt).and_then(|g| g.tabs.get(i)) else {
+                return;
+            };
+            if !t.agent || matches!(t.hook, Some((crate::agents::Hook::Ended, _))) {
+                return;
+            }
+            let why = if t.shown == AgentState::Working {
+                Some("Claude is working (Esc stops it)")
+            } else {
+                self.agents_send_blocker(&wt, &t.id.clone(), cx)
+            };
+            if let Some(why) = why {
+                self.agents.note = Some(format!("/clear not sent: {why}"));
+                cx.notify();
+                return;
+            }
+            let view = t.view.clone();
+            view.update(cx, |v, cx| v.submit_prompt("/clear", true, cx));
+            self.agents.focus_pending = true;
+            cx.notify();
         }
         #[cfg(not(feature = "terminal"))]
         let _ = cx;

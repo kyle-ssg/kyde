@@ -172,6 +172,12 @@ pub const ACTIONS: &[ActionDef] = &[
         label: "Open Scrollback in Editor",
     },
     ActionDef {
+        name: "agent_clear_conversation",
+        webstorm: "cmd-alt-k",
+        vscode: "cmd-alt-k",
+        label: "Clear Claude's Conversation (/clear)",
+    },
+    ActionDef {
         name: "agent_toggle_sidebar",
         webstorm: "cmd-alt-b",
         vscode: "cmd-alt-b",

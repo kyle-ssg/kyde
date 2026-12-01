@@ -180,6 +180,7 @@ actions!(
         AgentNewWorktree,
         AgentRename,
         AgentScrollback,
+        AgentClearConversation,
         AgentToggleSidebar,
         AgentToggleCode
     ]
@@ -429,6 +430,7 @@ fn apply_keymap(cx: &mut App, km: &Keymap) {
     bind_agents(cx, km, "agent_new_worktree", AgentNewWorktree);
     bind_agents(cx, km, "agent_rename", AgentRename);
     bind_agents(cx, km, "agent_scrollback", AgentScrollback);
+    bind_agents(cx, km, "agent_clear_conversation", AgentClearConversation);
     bind_agents(cx, km, "agent_toggle_sidebar", AgentToggleSidebar);
     // Kyde-wide, not just the Agents view: it flips back from a worktree's code too.
     bind_app(cx, km, "agent_toggle_code", AgentToggleCode);
