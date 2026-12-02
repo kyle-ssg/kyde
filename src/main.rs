@@ -4521,10 +4521,11 @@ fn apply_shot(view: &mut Kyde, name: &str, window: &mut Window, cx: &mut Context
         // more, and one ungrouped — mid-drag onto Work's header. `agents-add` (manual,
         // validation): the sidebar footer's ⊕ menu open. `agents-model` (manual, validation):
         // the on-screen tab's model menu open, in its pane's bottom-right corner, beside its
-        // quick actions.
+        // quick actions. `agents-actions` (the site's hero): the Actions palette open over it,
+        // on glass with KYDE_SHOT_OWN_FINDER; KYDE_SHOT_QUERY types into it.
         #[cfg(feature = "terminal")]
         "agents" | "agents-background" | "agents-code" | "agents-groups" | "agents-add"
-        | "agents-model" => {
+        | "agents-model" | "agents-actions" => {
             // Real paths, as git lists them (a symlinked fixture dir would show twice).
             let real = |p: PathBuf| p.canonicalize().unwrap_or(p);
             let root = std::env::var("KYDE_SHOT_REPO")
@@ -4748,6 +4749,14 @@ fn apply_shot(view: &mut Kyde, name: &str, window: &mut Window, cx: &mut Context
                 #[cfg(feature = "terminal")]
                 if cloud {
                     view.open_menu_submenu(Submenu::Cloud, cx);
+                }
+            }
+            if name == "agents-actions" {
+                view.act_actions(&Actions, window, cx);
+                if let Ok(q) = std::env::var("KYDE_SHOT_QUERY") {
+                    view.finder.query.update(cx, |e, cx| {
+                        e.set_content(q, Lang::PlainText, cx);
+                    });
                 }
             }
             cx.notify();

@@ -7,8 +7,8 @@
 #   ./scripts/screenshots.sh git-diff   # one shot by name
 #   PROFILE=debug ./scripts/screenshots.sh
 #
-# The README / site hero is a collage of agents.png, git-diff.png and merge.png: after
-# retaking any of them, rebuild it with `python3 scripts/hero.py`.
+# The README / site hero is a collage of agents-actions.png, git-diff.png and merge.png:
+# after retaking any of them, rebuild it with `python3 scripts/hero.py`.
 #
 # How it works: the app reads KYDE_SHOT=<name> at launch (see apply_shot in src/main.rs) and
 # drives itself straight into the right view. We run it against THIS repo under a throwaway
@@ -217,7 +217,7 @@ esac
 # git badges. Their agents are scripts/shot-agent.sh, whose scene each folder name picks; the
 # order here is the order apply_shot gives them their titles and dots.
 case "${1:-all}" in
-all | agents)
+all | agents | agents-actions)
     echo "==> generating agents fixture (clone + four worktrees)"
     AG="$FIX/kyde-agents"
     rm -rf "$AG"
@@ -284,7 +284,7 @@ shoot() {
     if [ "$mode" = region ]; then focus_only_kyde "$pid"; fi
     sleep 1  # let the hide settle + async layout / modal open / first paint settle
     # The agents' dots settle from "working" (fresh output) to idle / done.
-    if [ "$name" = agents ]; then sleep 2; fi
+    case "$name" in agents | agents-actions) sleep 2 ;; esac
 
     # Fix the capture target now the window exists (window id for full-bleed; largest-window
     # rect for a modal-over-main shot).
@@ -375,7 +375,7 @@ shoot_welcome_gif() {
 # (FPS counter, GIF burst) and run manually on demand:
 #   ./scripts/screenshots.sh fps
 #   ./scripts/screenshots.sh welcome-gif
-declare -a ALL=(git-diff light plugins plugins-window markdown-support go-to-file find-in-files find-diff rollback history local-history merge-conflicts merge terminal agents)
+declare -a ALL=(git-diff light plugins plugins-window markdown-support go-to-file find-in-files find-diff rollback history local-history merge-conflicts merge terminal agents agents-actions)
 want="${1:-all}"
 
 MAX_TRIES="${MAX_TRIES:-5}"
@@ -414,6 +414,8 @@ run_one() {
         merge-conflicts)  shoot_until merge-conflicts  merge-conflicts.png  region KYDE_SHOT_REPO="$MERGE_REPO" ;;
         terminal)         shoot_until terminal         terminal.png         window ;;
         agents)           shoot_until agents           agents.png           window KYDE_SHOT_REPO="$AGENTS_REPO" KYDE_SHOT_WORKTREES="$AGENTS_WTS" KYDE_SHOT_AGENT_CMD="bash $ROOT/scripts/shot-agent.sh" ;;
+        # The hero's front window: the same scene with the Actions palette over it, on glass.
+        agents-actions)   shoot_until agents-actions   agents-actions.png   region KYDE_SHOT_OWN_FINDER=1 KYDE_SHOT_REPO="$AGENTS_REPO" KYDE_SHOT_WORKTREES="$AGENTS_WTS" KYDE_SHOT_AGENT_CMD="bash $ROOT/scripts/shot-agent.sh" ;;
         changelog)        shoot_until changelog        changelog.png        region ;;
         fps)              shoot_until fps              fps.png              window KYDE_SHOT_FILE="$LOCK_REL" ;;
         welcome-gif)      shoot_welcome_gif ;;
