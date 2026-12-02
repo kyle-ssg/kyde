@@ -2,10 +2,11 @@
 
     python3 scripts/hero.py
 
-Fans out the Agents view (front and centre) over the commit view's side-by-side diff (left)
-and the 3-way merge (right), with soft shadows on a transparent background, into
-assets/screenshots/hero.png. Run it after scripts/screenshots.sh retakes any of agents.png,
-git-diff.png or merge.png. Needs Pillow (`pip3 install pillow`).
+Fans out the Agents view with the Actions palette on glass (front and centre) over the commit
+view's side-by-side diff (left) and the 3-way merge (right), with soft shadows on a transparent
+background, into assets/screenshots/hero.png. Run it after scripts/screenshots.sh retakes any
+of agents-actions.png, git-diff.png or merge.png (agents.png lends the window's corners). Needs
+Pillow (`pip3 install pillow`).
 """
 
 import os
@@ -21,8 +22,8 @@ def load(name):
 
 
 def round_corners_like(im, ref, k=64):
-    """Give `im` the rounded-corner alpha of window capture `ref`: merge.png is a region grab,
-    so its corners hold desktop wallpaper."""
+    """Give `im` the rounded-corner alpha of window capture `ref`: merge.png and
+    agents-actions.png are region grabs, so their corners hold desktop wallpaper."""
     corner = ref.getchannel("A").crop((0, 0, k, k))
     alpha = Image.new("L", im.size, 255)
     w, h = im.size
@@ -51,13 +52,14 @@ def place(canvas, im, x, y, blur=40, drop=24, opacity=150):
 
 def main():
     agents = load("agents")
+    front = round_corners_like(load("agents-actions"), agents)
     diff = load("git-diff")
     merge = round_corners_like(load("merge"), agents)
 
     canvas = Image.new("RGBA", (4200, 2000), (0, 0, 0, 0))
     place(canvas, scaled(diff, 1700), 100, 300)
     place(canvas, scaled(merge, 1700), 2400, 300)
-    place(canvas, scaled(agents, 2000), 1100, 150)
+    place(canvas, scaled(front, 2000), 1100, 150)
 
     margin = 60
     left, top, right, bottom = canvas.getchannel("A").point(lambda v: 255 if v > 8 else 0).getbbox()

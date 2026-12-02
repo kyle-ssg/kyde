@@ -20,7 +20,7 @@
 </p>
 
 <p align="center">
-  <img src="assets/screenshots/hero.png" alt="Kyde's Agents view in front, with a Claude Code agent at work and its worktrees' status dots, between the commit view's side-by-side diff with hunk checkboxes and the 3-way merge resolver" width="900">
+  <img src="assets/screenshots/hero.png" alt="Kyde's Agents view in front, its Actions palette open on Liquid Glass over a Claude Code agent at work, between the commit view's side-by-side diff with hunk checkboxes and the 3-way merge resolver" width="900">
 </p>
 
 I don't know Rust.
