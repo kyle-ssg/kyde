@@ -9185,6 +9185,26 @@ mod gpui_smoke_tests {
             .unwrap();
     }
 
+    /// A worktree removed outside Kyde while a tab kept its row (its agent ran `git worktree
+    /// remove`) has nothing left to lose: the Clean Up window ticks it, rather than waiting on
+    /// git state it can never read.
+    #[cfg(feature = "terminal")]
+    #[gpui::test]
+    fn agents_cleanup_ticks_a_worktree_whose_folder_is_gone(cx: &mut TestAppContext) {
+        let (handle, dir) = boot(cx);
+        let wt = dir.with_extension("gone");
+        let (_, g) = agents::read_git(&wt, None).expect("a gone folder still reads");
+        handle
+            .update(cx, |k, _w, cx| {
+                k.switch_mode(Mode::Agents, cx);
+                k.agents_add_space(dir.clone(), cx);
+                k.agents.cfg.spaces[0].worktrees.push(wt.clone());
+                k.agents.git.insert(wt.clone(), g);
+                assert!(k.agents_finished_worktrees().contains(&wt));
+            })
+            .unwrap();
+    }
+
     /// A restarted agent (`ky agent restart`, #252) takes its old tab's place in the strip:
     /// same spot, same name, and shown if that tab was.
     #[cfg(all(feature = "terminal", unix))]
@@ -9765,7 +9785,7 @@ mod gpui_smoke_tests {
             woken: None,
             model: None,
         };
-        let to = agents::moved_worktree(&dir, Some(&report), None).expect("EnterWorktree'd");
+        let to = agents::moved_worktree(&dir, &dir, Some(&report), None).expect("EnterWorktree'd");
         handle
             .update(cx, |k, _w, cx| {
                 let read = HookRead {

@@ -1287,6 +1287,9 @@ pub(crate) struct WtGit {
     /// path, byte for byte (a generated file the mainline has too), so removing the worktree
     /// loses nothing with them.
     pub same: usize,
+    /// Its folder is gone: removed outside Kyde (by its agent, or in a terminal) while a tab
+    /// kept its row. Removing it loses nothing — only the row is left.
+    pub gone: bool,
 }
 
 impl WtGit {
@@ -1327,13 +1330,20 @@ pub(crate) fn git_tip(g: WtGit, merged: bool) -> String {
 /// the worktree plainly has work in it.
 const SAME_CHECK_MAX: usize = 100;
 
-/// Read worktree `wt`'s branch + [`WtGit`]; `None` outside git. `pr_head` is the commit its
-/// branch's pull request was merged at, if it has one (`kyde_git::github::merged_heads`).
-/// Runs git: call it off the UI thread.
+/// Read worktree `wt`'s branch + [`WtGit`]; `None` outside git, [`WtGit::gone`] when its
+/// folder is. `pr_head` is the commit its branch's pull request was merged at, if it has one
+/// (`kyde_git::github::merged_heads`). Runs git: call it off the UI thread.
 pub(crate) fn read_git(
     wt: &std::path::Path,
     pr_head: Option<&str>,
 ) -> Option<(Option<String>, WtGit)> {
+    if !wt.exists() {
+        let gone = WtGit {
+            gone: true,
+            ..WtGit::default()
+        };
+        return Some((None, gone));
+    }
     let repo = kyde_git::Repo::discover(wt).ok()?;
     let files = repo.status().unwrap_or_default();
     let untracked: Vec<&std::path::Path> = files
@@ -2384,10 +2394,14 @@ pub(crate) fn repo_write(
 /// or outside the repository. It's where its latest write (`wrote`) landed, if that's in the
 /// repository and its session hasn't moved since — an agent that made a worktree with
 /// `git worktree add` and edits it by path is at work there, not where its session started.
-/// Else it's where its session is (`report`'s, see [`session_worktree`]). Runs git only when
-/// that differs from `wt`: call it off the UI thread.
+/// Else it's where its session is (`report`'s, see [`session_worktree`]). `repo` is the
+/// tab's project folder: which repository that is is read there, not in `wt` — `wt` may be
+/// gone already (removed under its agent, which then stepped back out with `ExitWorktree`),
+/// and the tab must still follow its session out. Runs git only when that differs from
+/// `wt`: call it off the UI thread.
 pub(crate) fn moved_worktree(
     wt: &std::path::Path,
+    repo: &std::path::Path,
     report: Option<&HookReport>,
     wrote: Option<&WriteReport>,
 ) -> Option<std::path::PathBuf> {
@@ -2403,7 +2417,7 @@ pub(crate) fn moved_worktree(
         if p == wt {
             return Ok(None);
         }
-        match (common(&p), common(&wt)) {
+        match (common(&p), common(repo)) {
             (Some(a), Some(b)) if a == b => Ok(Some(p)),
             _ => Err(()),
         }
@@ -3125,7 +3139,7 @@ mod tests {
             parse_hook(&json.to_string()).unwrap()
         };
         let moved_to = |cwd: &std::path::Path, session: std::path::PathBuf| {
-            moved_worktree(&repo, Some(&at(cwd, session)), None)
+            moved_worktree(&repo, &repo, Some(&at(cwd, session)), None)
         };
         // Working in a folder of its own worktree isn't a move; entering the other one is.
         assert_eq!(moved_to(&repo.join("src"), session(&repo)), None);
@@ -3138,6 +3152,7 @@ mod tests {
         // Another repository entirely isn't one of its worktrees.
         assert_eq!(
             moved_worktree(
+                &base.join("elsewhere"),
                 &base.join("elsewhere"),
                 Some(&at(&moved, session(&moved))),
                 None
@@ -3158,10 +3173,13 @@ mod tests {
         let home = at(&repo, session(&repo));
         let edit = wrote(moved.join("src/a.rs"));
         assert_eq!(
-            moved_worktree(&repo, Some(&home), Some(&edit)),
+            moved_worktree(&repo, &repo, Some(&home), Some(&edit)),
             Some(moved.clone())
         );
-        assert_eq!(moved_worktree(&moved, Some(&home), Some(&edit)), None);
+        assert_eq!(
+            moved_worktree(&moved, &repo, Some(&home), Some(&edit)),
+            None
+        );
         // A scratch file outside the repository says nothing: the last write in it stands.
         let scratch = wrote(base.join("notes.md"));
         assert_eq!(
@@ -3179,8 +3197,15 @@ mod tests {
         ]);
         let next = repo.join(".claude/worktrees/next").canonicalize().unwrap();
         assert_eq!(
-            moved_worktree(&moved, Some(&at(&next, session(&next))), Some(&edit)),
-            Some(next)
+            moved_worktree(&moved, &repo, Some(&at(&next, session(&next))), Some(&edit)),
+            Some(next.clone())
+        );
+        // Its session stepping back out of a worktree it removed (`ExitWorktree`): the tab
+        // follows it home, though the folder it was in is gone.
+        git(&["worktree", "remove", ".claude/worktrees/next"]);
+        assert_eq!(
+            moved_worktree(&next, &repo, Some(&home), None),
+            Some(repo.canonicalize().unwrap())
         );
         // The worktree left behind doesn't read as dirty for it.
         assert!(git(&["status", "--porcelain"]).contains(".claude/"));
