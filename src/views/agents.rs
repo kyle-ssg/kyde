@@ -636,7 +636,8 @@ impl Kyde {
                     .iter()
                     .filter(|s| {
                         read.iter().any(|(wt, r)| {
-                            r.as_ref().is_some_and(|(_, g)| g.ahead == 0)
+                            // A folder gone with its commits didn't push them.
+                            r.as_ref().is_some_and(|(_, g)| g.ahead == 0 && !g.gone)
                                 && this.agents.git.get(wt).is_some_and(|o| o.ahead > 0)
                                 && (s.path == *wt || s.worktrees.contains(wt))
                         })
@@ -3520,15 +3521,22 @@ impl Kyde {
         type Wrote = Option<(std::time::SystemTime, Option<crate::agents::WriteReport>)>;
         type Seen = Option<std::time::SystemTime>;
         type Followed = std::collections::HashSet<String>;
-        let probes: Vec<(PathBuf, String, Seen, Wrote, Seen, Followed)> = self
+        let probes: Vec<(PathBuf, PathBuf, String, Seen, Wrote, Seen, Followed)> = self
             .agents
             .tabs
             .iter()
             .flat_map(|(wt, g)| {
-                g.tabs.iter().filter(|t| t.agent).map(|t| {
+                // Its project's folder outlives the worktree (see `agents::moved_worktree`).
+                let repo = self
+                    .agents
+                    .cfg
+                    .space_of(wt)
+                    .map_or_else(|| wt.clone(), |s| s.path.clone());
+                g.tabs.iter().filter(|t| t.agent).map(move |t| {
                     let (id, followed) = (t.id.clone(), t.followed.clone());
                     (
                         wt.clone(),
+                        repo.clone(),
                         id,
                         t.hook_seen,
                         t.wrote.clone(),
@@ -3548,7 +3556,7 @@ impl Kyde {
                 .spawn(async move {
                     probes
                         .into_iter()
-                        .filter_map(|(wt, id, seen, wrote, subs_seen, followed)| {
+                        .filter_map(|(wt, repo, id, seen, wrote, subs_seen, followed)| {
                             let mtime = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified());
                             let path = crate::agents::state_path(&id);
                             let m = mtime(&path).ok()?;
@@ -3602,8 +3610,12 @@ impl Kyde {
                                     (wm, crate::agents::repo_write(&wt, fresh, kept.clone()))
                                 });
                             let last = wrote.as_ref().map_or(kept, |(_, w)| w.clone());
-                            let moved =
-                                crate::agents::moved_worktree(&wt, report.as_ref(), last.as_ref());
+                            let moved = crate::agents::moved_worktree(
+                                &wt,
+                                &repo,
+                                report.as_ref(),
+                                last.as_ref(),
+                            );
                             // Its model, once a turn is over (or the session's just begun):
                             // the session's own say, else what a fresh one started on.
                             let model = report
@@ -4763,6 +4775,8 @@ impl Kyde {
                 true,
             ),
             Some(_) if busy.is_some() => (busy.unwrap_or_default().into(), false, false),
+            // Removed outside Kyde while a tab kept its row: nothing left in it to lose.
+            Some(g) if g.gone => ("Its folder is gone already".into(), true, false),
             // Commits the merge didn't take (made since) aren't finished work.
             Some(g) if g.ahead > 0 => (
                 format!(
