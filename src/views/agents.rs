@@ -450,7 +450,7 @@ impl Kyde {
                 if open {
                     return;
                 }
-                self.agents_resume_tab(wt.to_path_buf(), id, cx);
+                self.agents_resume_tab(wt.to_path_buf(), id, t.teleported, cx);
             }
             (agent, _) => self.agents_new_tab(wt.to_path_buf(), agent, None, cx),
         }
@@ -2509,7 +2509,7 @@ impl Kyde {
                 .get(&wt)
                 .and_then(|c| c.session.clone())
             {
-                Some(id) => self.agents_resume_tab(wt, id, cx),
+                Some(id) => self.agents_resume_tab(wt, id, false, cx),
                 None if self.agents.cfg.spaces.iter().any(|s| s.path == wt)
                     || self.agents.cfg.is_scratch(&wt) =>
                 {
@@ -2606,12 +2606,21 @@ impl Kyde {
         }
     }
 
-    /// Reopen an agent tab on its Claude Code session (`<start command> --resume <id>`).
-    fn agents_resume_tab(&mut self, wt: PathBuf, session: String, cx: &mut Context<Self>) {
+    /// Reopen an agent tab on its Claude Code session (`<start command> --resume <id>`). A
+    /// `teleported` one resumes with Remote Control on, as it was left (`agents_remote_control`):
+    /// unlike `--teleport`, `--resume` takes the flag.
+    fn agents_resume_tab(
+        &mut self,
+        wt: PathBuf,
+        session: String,
+        teleported: bool,
+        cx: &mut Context<Self>,
+    ) {
         let line = format!(
-            "{} --resume {}",
+            "{} --resume {}{}",
             self.agents.cfg.default_command(),
-            crate::agents::shell_quote(&session)
+            crate::agents::shell_quote(&session),
+            if teleported { " --remote-control" } else { "" }
         );
         self.agents_spawn_tab(wt, true, Some(line), Some(session), false, None, cx);
     }
@@ -2619,7 +2628,7 @@ impl Kyde {
     /// A tab continuing a claude.ai/code cloud session in worktree `wt`: `<start command>
     /// --teleport`, whose own picker lists your sessions (the CLI has no other way to list
     /// them). Then it's an agent like any other — its hook reports the session it lands in —
-    /// marked as teleported.
+    /// marked as teleported, with Remote Control to turn on once it's there.
     fn agents_teleport_tab(&mut self, wt: PathBuf, cx: &mut Context<Self>) {
         let line = format!("{} --teleport", self.agents.cfg.default_command());
         let brief = self.agents_task_brief(&wt, false, cx);
@@ -2633,6 +2642,7 @@ impl Kyde {
             .and_then(|g| g.tabs.last_mut())
         {
             t.teleported = true;
+            t.rc_pending = true;
             t.used = true;
             self.agents_save(cx);
         }
@@ -2764,6 +2774,8 @@ impl Kyde {
         {
             t.used = true;
             t.teleported = saved.teleported;
+            // Still in teleport's picker when Kyde quit: its session hasn't landed yet.
+            t.rc_pending = saved.teleported && saved.session.is_none();
         }
         true
     }
@@ -2867,6 +2879,7 @@ impl Kyde {
             actions: Vec::new(),
             actions_for: None,
             teleported: false,
+            rc_pending: false,
             verdict: None,
             ai: None,
         });
@@ -3645,6 +3658,54 @@ impl Kyde {
         .detach();
     }
 
+    /// Turn Remote Control on in tab `id`'s teleported session, once. `--teleport` starts a
+    /// session without it, so new work there "stays local and will not appear in the Claude
+    /// app" — Remote Control is what keeps the conversation in view there, on your phone or
+    /// claude.ai/code. `/remote-control` toggles, so it's typed once only, and only into
+    /// Claude Code at its empty prompt: not over a dialog or a draft (the next report tries
+    /// again), nor into a shell it has left (`agents::holds_terminal`, read off the UI thread).
+    fn agents_remote_control(&mut self, wt: &Path, id: &str, cx: &mut Context<Self>) {
+        if self.agents_send_blocker(wt, id, cx).is_some() {
+            return;
+        }
+        let Some(pid) = self
+            .agents
+            .tabs
+            .get(wt)
+            .and_then(|g| g.tabs.iter().find(|t| t.id == id))
+            .map(|t| t.view.read(cx).shell_pid())
+        else {
+            return;
+        };
+        let (wt, id) = (wt.to_path_buf(), id.to_string());
+        cx.spawn(async move |this, cx| {
+            let held = cx
+                .background_executor()
+                .spawn(async move { crate::agents::holds_terminal(pid) })
+                .await;
+            this.update(cx, |this, cx| {
+                if !held || this.agents_send_blocker(&wt, &id, cx).is_some() {
+                    return;
+                }
+                // Still to do: two reports in a row type it once.
+                let Some(t) = this
+                    .agents
+                    .tabs
+                    .get_mut(&wt)
+                    .and_then(|g| g.tabs.iter_mut().find(|t| t.id == id))
+                    .filter(|t| t.rc_pending)
+                else {
+                    return;
+                };
+                t.rc_pending = false;
+                t.view
+                    .update(cx, |v, cx| v.submit_prompt("/remote-control", true, cx));
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     /// Take in fresh hook reports: the exact session (for resume), the agent's state — and
     /// alert when one finishes or starts waiting on you while you're not looking at it.
     pub(crate) fn agents_apply_hooks(&mut self, found: Vec<HookRead>, cx: &mut Context<Self>) {
@@ -3654,6 +3715,7 @@ impl Kyde {
         let (mut learned, mut sound, mut moves) = (false, None, Vec::new());
         let (mut subs_changed, mut stopped, mut live) = (false, Vec::new(), Vec::new());
         let mut model_changed = false;
+        let mut remote = Vec::new();
         // Worktrees with review feedback waiting, whose agents just reported: each may be free
         // for it now. (Only these — a busy check for every queue each tick would spawn `pgrep`s.)
         let mut waiting: Vec<PathBuf> = found
@@ -3771,7 +3833,14 @@ impl Kyde {
                     t.actions_for = Some(at);
                 }
             }
+            // A teleported session at its prompt: Remote Control goes on now.
+            if t.rc_pending && t.session.is_some() && matches!(r.hook, Hook::Ready | Hook::Done) {
+                remote.push((wt.clone(), id.clone()));
+            }
             t.hook = Some((r.hook, at));
+        }
+        for (wt, id) in remote {
+            self.agents_remote_control(&wt, &id, cx);
         }
         if let Some(s) = sound {
             self.agents_alert(s);
