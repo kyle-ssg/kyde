@@ -7,6 +7,19 @@ use super::*;
 
 impl Render for Kyde {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The sidebar's native tab control shows only while a frame draws the sidebar.
+        #[cfg(target_os = "macos")]
+        platform::segmented::frame_begin();
+        let root = self.render_window(window, cx);
+        #[cfg(target_os = "macos")]
+        platform::segmented::frame_end();
+        root
+    }
+}
+
+impl Kyde {
+    /// The main window's whole tree, for [`Render::render`].
+    fn render_window(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
         // macOS draws what's its own in this window (sidebar, traffic lights) to match the
         // theme, light or dark.
         #[cfg(target_os = "macos")]

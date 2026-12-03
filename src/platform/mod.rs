@@ -15,6 +15,8 @@ pub(crate) mod keyboard_layout;
 #[cfg(all(feature = "terminal", target_os = "macos"))]
 pub(crate) mod locale;
 pub(crate) mod scratch;
+#[cfg(target_os = "macos")]
+pub(crate) mod segmented;
 pub(crate) mod shellcmd;
 #[cfg(target_os = "macos")]
 pub(crate) mod system_colors;
