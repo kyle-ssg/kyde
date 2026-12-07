@@ -11,13 +11,16 @@
 //! the control ([`frame_end`]).
 
 use objc2::rc::Retained;
+use objc2::runtime::AnyObject;
 use objc2::MainThreadMarker;
 use objc2_app_kit::{
-    NSSegmentStyle, NSSegmentSwitchTracking, NSSegmentedControl, NSView, NSWindowOrderingMode,
+    NSFont, NSFontAttributeName, NSSegmentStyle, NSSegmentSwitchTracking, NSSegmentedControl,
+    NSStringDrawing, NSView, NSWindowOrderingMode,
 };
-use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
+use objc2_foundation::{NSDictionary, NSPoint, NSRect, NSSize, NSString};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 
 /// The control, and what it was last given (`AppKit` is told only what changed).
 struct Seg {
@@ -32,6 +35,33 @@ thread_local! {
     static SEG: RefCell<Option<Seg>> = const { RefCell::new(None) };
     /// Whether this frame draws the sidebar ([`drawn`]).
     static DRAWN: Cell<bool> = const { Cell::new(false) };
+    /// [`label_width`]'s answers: the tabs' names and counts, asked for every frame.
+    static WIDTHS: RefCell<HashMap<String, f32>> = RefCell::new(HashMap::new());
+}
+
+/// The control's label size at its regular size, in pt.
+const LABEL_PT: f64 = 13.0;
+
+/// How wide the control sets `text` in a segment's label: `AppKit`'s own measure, in the
+/// system font at the control's size. gpui's sum of glyph advances comes out about 3%
+/// narrower, enough to put a count's badge visibly off its digits.
+pub(crate) fn label_width(text: &str) -> f32 {
+    WIDTHS.with(|w| {
+        if let Some(&known) = w.borrow().get(text) {
+            return known;
+        }
+        let font = NSFont::systemFontOfSize(LABEL_PT);
+        let font: &AnyObject = &font;
+        // SAFETY: reading a constant `AppKit` exports for its whole lifetime.
+        let key = unsafe { NSFontAttributeName };
+        let attrs = NSDictionary::from_slices(&[key], &[font]);
+        // SAFETY: `attrs` maps the font attribute to an `NSFont`, the type it takes.
+        let size = unsafe { NSString::from_str(text).sizeWithAttributes(Some(&attrs)) };
+        #[allow(clippy::cast_possible_truncation)]
+        let width = size.width as f32;
+        w.borrow_mut().insert(text.to_string(), width);
+        width
+    })
 }
 
 /// A frame of the main window begins: unless it draws the sidebar, the control hides at its

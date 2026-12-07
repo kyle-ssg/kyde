@@ -171,6 +171,8 @@ objc2-foundation = { workspace = true, features = [
     "NSString",
     "NSArray",
     "NSURL",
+    "NSDictionary",
+    "NSAttributedString",
 ] }
 objc2-app-kit = { workspace = true, features = [
     "NSApplication",
@@ -191,6 +193,9 @@ objc2-app-kit = { workspace = true, features = [
     "NSColorSpace",
     "NSControl",
     "NSSegmentedControl",
+    "NSFont",
+    "NSAttributedString",
+    "NSStringDrawing",
     "block2",
     "objc2-core-foundation",
 ] }
