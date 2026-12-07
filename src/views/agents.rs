@@ -5663,6 +5663,67 @@ impl Kyde {
             .into_any_element()
     }
 
+    /// The sidebar's tabs as the system's own segmented control (`platform::segmented`), which
+    /// `AppKit` draws under this slot. gpui lays out one click target per segment — `(tab, id,
+    /// label, width)` — sharing out any room left over equally, and gives the control the
+    /// same widths, so each click lands on the segment drawn under it.
+    fn render_side_segments(
+        &self,
+        segments: Vec<(SideTab, &'static str, String, f32)>,
+        tab: SideTab,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let selected = segments.iter().position(|s| s.0 == tab).unwrap_or(0);
+        let given: Vec<(String, f32)> = segments
+            .iter()
+            .map(|(_, _, label, w)| (label.clone(), *w))
+            .collect();
+        #[cfg(target_os = "macos")]
+        crate::platform::segmented::drawn();
+        let place = gpui::canvas(
+            move |bounds, window, _cx| {
+                let sum: f32 = given.iter().map(|s| s.1).sum();
+                #[allow(clippy::cast_precision_loss)]
+                let extra =
+                    ((f32::from(bounds.size.width) - sum) / given.len().max(1) as f32).max(0.0);
+                let given: Vec<(String, f32)> =
+                    given.into_iter().map(|(l, w)| (l, w + extra)).collect();
+                // As wide as its segments: never narrower than they are, should they overflow.
+                let mut bounds = bounds;
+                bounds.size.width = px(given.iter().map(|s| s.1).sum());
+                #[cfg(target_os = "macos")]
+                crate::platform::segmented::place(window, bounds, &given, selected);
+                #[cfg(not(target_os = "macos"))]
+                let _ = (window, bounds, given, selected);
+            },
+            |_, (), _, _| {},
+        )
+        .absolute()
+        .size_full();
+        div()
+            .relative()
+            .flex()
+            .flex_row()
+            .flex_1()
+            .min_w_0()
+            .h(px(SEGMENT_H))
+            .child(place)
+            .children(segments.into_iter().map(|(which, id, _, w)| {
+                div()
+                    .id(id)
+                    .flex_grow()
+                    .flex_shrink_0()
+                    .flex_basis(px(w))
+                    .h_full()
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _e, _w, cx| this.agents_show_tab(which, cx)),
+                    )
+            }))
+            .into_any_element()
+    }
+
     /// The spaces sidebar: each space (its own folder = default worktree, with its branch)
     /// and its linked worktrees beneath, tree-style, each with a status dot.
     fn render_agents_sidebar(&self, ui: &'static str, cx: &mut Context<Self>) -> gpui::AnyElement {
@@ -5711,24 +5772,35 @@ impl Kyde {
                         cx.listener(move |this, _e, _w, cx| this.agents_show_tab(which, cx)),
                     )
             };
+        // Over the system sidebar the tabs are the system's own segmented control (#280).
+        let native = cfg!(target_os = "macos") && chrome::glass_on(cx);
+        let text_w = text_width(cx, ui);
         // Each tab's pill width (full label, short label), measured: a pill's padding +
         // border, its label, and its count badge when it has one.
-        let pill_w = {
-            let text_w = text_width(cx, ui);
-            move |label: &str, count: usize| {
-                let badge = if count > 0 {
-                    6.0 + 10.0 + text_w(&count.to_string(), 10.0)
-                } else {
-                    0.0
-                };
-                18.0 + text_w(label, fs) + badge
-            }
+        let pill_w = |label: &str, count: usize| {
+            let badge = if count > 0 {
+                6.0 + 10.0 + text_w(&count.to_string(), 10.0)
+            } else {
+                0.0
+            };
+            18.0 + text_w(label, fs) + badge
+        };
+        // A segment's: its label (with its count) at the control's own 13 pt, padded as
+        // `AppKit` pads it.
+        let segment = |label: &str, count: usize| {
+            let label = segment_label(label, count);
+            let w = text_w(&label, 13.0) + SEGMENT_PAD;
+            (label, w)
         };
         let widths: Vec<(f32, f32)> = SIDE_TABS
             .iter()
             .map(|(which, _, full, short)| {
                 let n = total(*which);
-                (pill_w(full, n), pill_w(short, n))
+                if native {
+                    (segment(full, n).1, segment(short, n).1)
+                } else {
+                    (pill_w(full, n), pill_w(short, n))
+                }
             })
             .collect();
         let icon = |id: &'static str, path: &'static str, tip: SharedString| {
@@ -5794,7 +5866,9 @@ impl Kyde {
         #[allow(clippy::cast_precision_loss)]
         let avail = self.agents.sidebar_w - 12.0 - (tools.len() + 1) as f32 * 24.0 - 4.0;
         let active = SIDE_TABS.iter().position(|t| t.0 == tab).unwrap_or(0);
-        let (shown, short) = fit_tabs(avail, &widths, active, 2.0, 22.0);
+        // Segments abut; pills stand apart.
+        let gap = if native { 0.0 } else { 2.0 };
+        let (shown, short) = fit_tabs(avail, &widths, active, gap, 22.0);
         let hidden: Vec<SideTab> = (0..SIDE_TABS.len())
             .filter(|i| !shown.contains(i))
             .map(|i| SIDE_TABS[i].0)
@@ -5833,10 +5907,28 @@ impl Kyde {
                     .flex_1()
                     .min_w_0()
                     .overflow_hidden()
-                    .children(shown.into_iter().map(|i| {
-                        let (which, id, full, brief) = SIDE_TABS[i];
-                        tab_btn(id, if short { brief } else { full }, which, cx)
-                    }))
+                    .map(|d| {
+                        let pick = |i: usize| {
+                            let (which, id, full, brief) = SIDE_TABS[i];
+                            (which, id, if short { brief } else { full })
+                        };
+                        if native {
+                            let segments = shown
+                                .iter()
+                                .map(|&i| {
+                                    let (which, id, label) = pick(i);
+                                    let (label, w) = segment(label, total(which));
+                                    (which, id, label, w)
+                                })
+                                .collect();
+                            d.child(self.render_side_segments(segments, tab, cx))
+                        } else {
+                            d.children(shown.iter().map(|&i| {
+                                let (which, id, label) = pick(i);
+                                tab_btn(id, label, which, cx)
+                            }))
+                        }
+                    })
                     .children(more),
             )
             .children(tools)
@@ -10140,6 +10232,23 @@ fn agents_pending_row(
                 ),
         )
         .into_any_element()
+}
+
+/// The system segmented control's height at its regular size, measured off `AppKit`
+/// (`fittingSize`): the slot the sidebar's tabs take over the system sidebar.
+const SEGMENT_H: f32 = 24.0;
+
+/// What `AppKit` puts round a segment's label at the regular size, measured (`sizeToFit` less
+/// the label, 24.1–24.4 pt), with a point to spare so a label gpui measures isn't cut short.
+const SEGMENT_PAD: f32 = 26.0;
+
+/// A sidebar tab's segment label: its name, and its count when it has one.
+fn segment_label(label: &str, count: usize) -> String {
+    if count > 0 {
+        format!("{label} {count}")
+    } else {
+        label.to_string()
+    }
 }
 
 /// The sidebar's tabs, in order: (tab, element id, label, short label for a narrow sidebar).
