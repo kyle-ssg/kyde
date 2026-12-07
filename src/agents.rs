@@ -903,6 +903,9 @@ pub(crate) struct TabFacts {
     pub unused: bool,
     /// Its worktree's branch has a merged pull request.
     pub merged: bool,
+    /// It's in its project's own checkout — never removed, so the tab is all there is to
+    /// close — with that pull request merged, nothing made since, and its agent between turns.
+    pub merged_at_rest: bool,
     /// Its worktree has no uncommitted changes.
     pub clean: bool,
     /// The AI check said its work is done — and why.
@@ -910,14 +913,22 @@ pub(crate) struct TabFacts {
 }
 
 /// Why `f`'s tab may be closed under `rules` (`None` = keep it). Every rule waits for the tab
-/// to print nothing for `rules.quiet()` first, and unseen output is always kept. The tab on
-/// screen is judged like any other — whether it then closes by itself is [`auto_closes`].
+/// to print nothing for `rules.quiet()` first — but for [`TabFacts::merged_at_rest`]: opening
+/// a checkout resumes its session, which restarts that spell — and unseen output is always
+/// kept. The tab on screen is judged like any other — whether it then closes by itself is
+/// [`auto_closes`].
 pub(crate) fn closable(
     f: &TabFacts,
     rules: kyde_config::agents::CleanupRules,
     idle_hours: u32,
 ) -> Option<String> {
-    if f.unseen || f.quiet < rules.quiet() {
+    if f.unseen {
+        return None;
+    }
+    if rules.merged && f.merged_at_rest {
+        return Some("its pull request is merged".into());
+    }
+    if f.quiet < rules.quiet() {
         return None;
     }
     if rules.agent_quit && f.at_prompt {
@@ -1294,6 +1305,8 @@ pub(crate) struct WtGit {
     /// path, byte for byte (a generated file the mainline has too), so removing the worktree
     /// loses nothing with them.
     pub same: usize,
+    /// HEAD is in its branch's merged pull request: nothing here was made since the merge.
+    pub in_pr: bool,
     /// Its folder is gone: removed outside Kyde (by its agent, or in a terminal) while a tab
     /// kept its row. Removing it loses nothing — only the row is left.
     pub gone: bool,
@@ -1373,10 +1386,12 @@ pub(crate) fn read_git(
             .map_or(0, |m| repo.same_as(m, &untracked));
         g.changed -= g.same;
     }
+    let past = pr_head.and_then(|c| repo.commits_past(c));
+    g.in_pr = past == Some(0);
     if g.ahead > 0 {
         // A merge usually deletes the remote branch, and git then counts the whole branch as
         // unpushed: only what the merged pull request doesn't have still is.
-        if let Some(past) = pr_head.and_then(|c| repo.commits_past(c)) {
+        if let Some(past) = past {
             g.ahead = g.ahead.min(past);
         }
         // Nothing past the merge, or it's all on the mainline already: where it was going.
