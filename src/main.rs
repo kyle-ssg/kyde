@@ -1930,6 +1930,10 @@ struct AgentTab {
     actions_for: Option<std::time::Instant>,
     /// It continues a claude.ai/code cloud session (`agents_teleport_tab`): marked so.
     teleported: bool,
+    /// Its teleported session hasn't been handed `/remote-control` yet: a teleport starts
+    /// without Remote Control, so the conversation would drop out of the Claude app
+    /// (`agents_remote_control`).
+    rc_pending: bool,
     /// The cleanup's finding: why this tab can be closed (`None` = keep it).
     verdict: Option<String>,
     /// The last AI "is it done?" check: the output it had seen, and its answer.
@@ -9006,6 +9010,10 @@ mod gpui_smoke_tests {
                     tabs.len() == 1 && tabs[0].agent && tabs[0].teleported,
                     "one agent tab, marked as teleported"
                 );
+                assert!(
+                    tabs[0].rc_pending,
+                    "Remote Control to turn on once it lands"
+                );
                 wt.clone()
             })
             .unwrap();
@@ -9025,6 +9033,94 @@ mod gpui_smoke_tests {
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
         let _ = std::fs::remove_dir_all(&wt);
+    }
+
+    /// A teleported session starts without Remote Control, so it drops out of the Claude app
+    /// (#277): once it lands at Claude's empty prompt, Kyde types `/remote-control` into it —
+    /// once, as the command toggles. Real PTY.
+    #[cfg(all(feature = "terminal", unix))]
+    #[gpui::test]
+    fn agents_teleported_session_turns_on_remote_control_once(cx: &mut TestAppContext) {
+        let (handle, dir) = boot(cx);
+        let id = handle
+            .update(cx, |k, _w, cx| {
+                // Claude's empty input box, held open by a program in front of the shell.
+                k.agents.cfg.command = "printf '\\n❯ '; sleep 30".into();
+                k.switch_mode(Mode::Agents, cx);
+                k.agents_add_space(dir.clone(), cx);
+                k.agents_new_tab(dir.clone(), true, None, cx);
+                let t = k
+                    .agents
+                    .tabs
+                    .get_mut(&dir)
+                    .unwrap()
+                    .tabs
+                    .last_mut()
+                    .unwrap();
+                (t.teleported, t.rc_pending) = (true, true);
+                t.id.clone()
+            })
+            .unwrap();
+        let tab = |cx: &mut TestAppContext, f: &dyn Fn(&AgentTab, &gpui::App) -> bool| {
+            cx.run_until_parked();
+            handle
+                .read_with(cx, |k, app| {
+                    let t = k.agents.tabs[&dir].tabs.iter().find(|t| t.id == id);
+                    t.is_some_and(|t| f(t, app))
+                })
+                .unwrap()
+        };
+        let wait =
+            |cx: &mut TestAppContext, what: &str, f: &dyn Fn(&AgentTab, &gpui::App) -> bool| {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+                while !tab(cx, f) {
+                    assert!(std::time::Instant::now() < deadline, "never {what}");
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+            };
+        wait(cx, "showed the empty box", &|t, app| {
+            t.view.read(app).claude_box_empty() == Some(true)
+        });
+        let ready = |id: &str| HookRead {
+            wt: dir.clone(),
+            id: id.to_string(),
+            state: Some((
+                std::time::SystemTime::now(),
+                Some(agents::HookReport {
+                    hook: agents::Hook::Ready,
+                    session: Some("s1".into()),
+                    cwd: None,
+                    transcript: None,
+                    background: None,
+                    woken: None,
+                    model: None,
+                }),
+            )),
+            moved: None,
+            wrote: None,
+            subs: None,
+            session: None,
+            follow: None,
+            model: None,
+        };
+        handle
+            .update(cx, |k, _w, cx| k.agents_apply_hooks(vec![ready(&id)], cx))
+            .unwrap();
+        wait(cx, "typed /remote-control", &|t, app| {
+            !t.rc_pending && t.view.read(app).tail_text(5).contains("/remote-control")
+        });
+        // The next report types nothing more.
+        handle
+            .update(cx, |k, _w, cx| k.agents_apply_hooks(vec![ready(&id)], cx))
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        assert!(tab(cx, &|t, app| t
+            .view
+            .read(app)
+            .tail_text(5)
+            .matches("/remote-control")
+            .count()
+            == 1));
     }
 
     /// Scratch: a new scratch tab gets a folder of its own — a row under Scratch, its agent
