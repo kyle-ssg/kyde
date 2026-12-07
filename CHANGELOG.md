@@ -45,6 +45,21 @@ See [RELEASING.md](RELEASING.md) for how releases are cut.
 * use the system command shell when opening the embedded terminal on Windows
 * **linux:** the AppImage starts on glibc 2.35 and newer (Ubuntu 22.04, Debian 12, Linux Mint 21), not only on 2.39+
 
+## [2.25.0](https://github.com/kyle-ssg/kyde/compare/kyde-v2.24.0...kyde-v2.25.0) (2026-12-07)
+
+
+### Features
+
+* **agents:** a continued cloud session stays in the Claude app ([#282](https://github.com/kyle-ssg/kyde/issues/282)) ([2f614ac](https://github.com/kyle-ssg/kyde/commit/2f614acef6ddd8e7763df786ab9bf9c002dfe938)), closes [#277](https://github.com/kyle-ssg/kyde/issues/277)
+* **macos:** the Agents sidebar's tabs are the system's segmented control ([#284](https://github.com/kyle-ssg/kyde/issues/284)) ([1714275](https://github.com/kyle-ssg/kyde/commit/171427508a3effa9e1fd653c06f067e6463daae1)), closes [#280](https://github.com/kyle-ssg/kyde/issues/280)
+
+
+### Bug Fixes
+
+* **agents:** Clean Up ticks a worktree whose folder is already gone ([#285](https://github.com/kyle-ssg/kyde/issues/285)) ([4724819](https://github.com/kyle-ssg/kyde/commit/47248191c2f7065c9a71d03b094372ec75d48a2b))
+* **agents:** the AI check counts an answered question as done ([#287](https://github.com/kyle-ssg/kyde/issues/287)) ([8dec3a8](https://github.com/kyle-ssg/kyde/commit/8dec3a887d12c7929ba4c87c8cacc5fd5d518062))
+* **terminal:** ⌘-click takes a file path with spaces in its name whole ([#281](https://github.com/kyle-ssg/kyde/issues/281)) ([d6b2c98](https://github.com/kyle-ssg/kyde/commit/d6b2c98e94136da227e22d7682d3b277dd067e72)), closes [#278](https://github.com/kyle-ssg/kyde/issues/278)
+
 ## [2.24.0](https://github.com/kyle-ssg/kyde/compare/kyde-v2.23.0...kyde-v2.24.0) (2026-12-01)
 
 
