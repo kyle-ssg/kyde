@@ -1030,7 +1030,11 @@ fn claude_bin() -> std::path::PathBuf {
         .unwrap_or_else(|| "claude".into())
 }
 
-/// The AI check's question about one tab, from what's known of it.
+/// The AI check's question about one tab, from what's known of it. It's asked only once the
+/// tab has gone quiet, so the latest prompt is usually answered on screen already: the
+/// question says so, or the model reads that prompt as still pending. And "committed" is
+/// spelled out as nothing left uncommitted, or a question answered with no change to commit
+/// reads as unfinished work.
 pub(crate) fn done_prompt(
     title: &str,
     task: &str,
@@ -1041,10 +1045,13 @@ pub(crate) fn done_prompt(
     format!(
         "You're deciding whether an AI coding agent's terminal tab can be closed. Done means: \
          its task is finished (or abandoned), nothing is waiting on the user (no question, \
-         approval or decision pending), and its work is committed. A session with no real \
-         task in it (only slash commands like /caveman or /resume, a greeting, nothing \
-         asked) is done too. Not done: mid-task, waiting for an answer, or uncommitted \
-         unfinished work.\n\n\
+         approval or decision pending), and nothing it changed is left uncommitted (a task \
+         that changed nothing, such as explaining or reviewing, has nothing to commit). A \
+         session with no real task in it (only slash commands like /caveman or /resume, a \
+         greeting, nothing asked) is done too. Not done: mid-task, waiting for an answer, \
+         or uncommitted unfinished work. The agent has printed nothing for a while: when \
+         the terminal ends with its reply to the latest prompt, that prompt has been \
+         answered, it isn't waiting.\n\n\
          Title: {title}\nTask: {task}\nLatest prompt: {latest}\nGit: {git}\n\
          Last lines of the terminal:\n{terminal_tail}\n\n\
          Reply with ONLY JSON: {{\"done\": true|false, \"reason\": \"<8 words>\"}}"
