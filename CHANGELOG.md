@@ -45,6 +45,13 @@ See [RELEASING.md](RELEASING.md) for how releases are cut.
 * use the system command shell when opening the embedded terminal on Windows
 * **linux:** the AppImage starts on glibc 2.35 and newer (Ubuntu 22.04, Debian 12, Linux Mint 21), not only on 2.39+
 
+## [2.25.1](https://github.com/kyle-ssg/kyde/compare/kyde-v2.25.0...kyde-v2.25.1) (2026-12-07)
+
+
+### Bug Fixes
+
+* **macos:** the Agents sidebar's tab counts are badges again ([#289](https://github.com/kyle-ssg/kyde/issues/289)) ([9f4d06b](https://github.com/kyle-ssg/kyde/commit/9f4d06b87478d1b8697e4214b1b41065e73a73e2))
+
 ## [2.25.0](https://github.com/kyle-ssg/kyde/compare/kyde-v2.24.0...kyde-v2.25.0) (2026-12-07)
 
 
