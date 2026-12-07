@@ -9116,11 +9116,16 @@ impl Kyde {
                 d.child(label("GIT")).child(body(git_line))
             })
             .children(sync_line.map(body))
-            .child(label("TASK"))
-            .child(body(ctx.and_then(|c| c.first_prompt.clone()).map_or_else(
-                || "No agent session recorded here yet.".to_string(),
-                |p| clip(&p, 1200),
-            )))
+            // A session whose first prompt can't be told (only commands so far) shows none.
+            .children(
+                match ctx {
+                    None => Some("No agent session recorded here yet.".to_string()),
+                    Some(c) => c.first_prompt.as_deref().map(|p| clip(p, 1200)),
+                }
+                .map(|task| [label("TASK"), body(task)])
+                .into_iter()
+                .flatten(),
+            )
             .children(
                 ctx.and_then(|c| c.last_prompt.clone())
                     .map(|p| [label("LATEST PROMPT"), body(clip(&p, 600))])

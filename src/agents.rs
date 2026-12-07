@@ -1550,10 +1550,14 @@ pub(crate) fn assign_sessions(
         .collect()
 }
 
-/// Bytes read from a session file's start (first prompt) and end (latest title/prompt) —
-/// session files run to megabytes; these ends hold what we need.
-const HEAD_BYTES: u64 = 128 * 1024;
+/// Bytes read from a session file's end (latest title/prompt) — session files run to
+/// megabytes; the end holds what we need.
 const TAIL_BYTES: u64 = 256 * 1024;
+
+/// How far into a session file its first prompt is looked for. It's read in whole lines from
+/// the start, stopping at the prompt: one carrying pasted screenshots (megabytes of base64)
+/// still parses, and one that follows a long first command's output is still found.
+const FIRST_PROMPT_BYTES: u64 = 4 * 1024 * 1024;
 
 /// [`AgentContext`] for worktree `wt`'s newest Claude Code session; `None` without one.
 /// Reads only the file's head and tail. File IO: call it off the UI thread.
@@ -1584,19 +1588,23 @@ pub(crate) fn read_session_context(wt: &std::path::Path, session: &str) -> Optio
     Some(context_of_file(&path, updated))
 }
 
-/// The context in session file `path`, from its head and tail.
+/// The context in session file `path`, from its start and its tail.
 fn context_of_file(path: &std::path::Path, updated: Option<std::time::SystemTime>) -> AgentContext {
     let tail = read_end(path, TAIL_BYTES, true);
-    let head = read_end(path, HEAD_BYTES, false);
-    let mut ctx = context_from(&head, &tail, updated);
+    let head: Box<dyn std::io::BufRead> = match std::fs::File::open(path) {
+        Ok(f) => Box::new(std::io::BufReader::new(f)),
+        Err(_) => Box::new(std::io::empty()),
+    };
+    let mut ctx = context_from(head, &tail, updated);
     ctx.session = path.file_stem().map(|s| s.to_string_lossy().into_owned());
     ctx
 }
 
-/// Parse the context out of a session file's `head` and `tail` (JSONL; a line cut by the
-/// byte window just fails to parse and is skipped).
+/// Parse the context out of a session file: `head` reads it from the start (for its first
+/// prompt, see [`FIRST_PROMPT_BYTES`]) and `tail` is its end (JSONL; a line cut by the byte
+/// window just fails to parse and is skipped).
 pub(crate) fn context_from(
-    head: &str,
+    head: impl std::io::BufRead,
     tail: &str,
     updated: Option<std::time::SystemTime>,
 ) -> AgentContext {
@@ -1613,10 +1621,11 @@ pub(crate) fn context_from(
     AgentContext {
         title: latest("ai-title", "aiTitle"),
         last_prompt: latest("last-prompt", "lastPrompt"),
-        first_prompt: head
-            .lines()
+        first_prompt: std::io::BufRead::split(std::io::Read::take(head, FIRST_PROMPT_BYTES), b'\n')
+            .map_while(Result::ok)
+            .map(|l| String::from_utf8_lossy(&l).into_owned())
             .filter(|l| l.contains("\"type\":\"user\""))
-            .find_map(human_prompt),
+            .find_map(|l| human_prompt(&l)),
         updated,
         session: None,
     }
@@ -2740,12 +2749,14 @@ mod tests {
             "\n",
             r#"{"type":"user","isMeta":true,"message":{"content":[{"type":"text","text":"skill text"}]}}"#,
             "\n",
-            r#"{"type":"user","origin":{"kind":"human"},"message":{"content":[{"type":"text","text":"build an AI tab"},{"type":"image"}]}}"#,
-            "\n",
         );
+        // The first prompt carries a pasted screenshot: one line longer than a fixed byte
+        // window from the start would hold.
+        let shot = "A".repeat(512 * 1024);
+        let head = format!(
+            r#"{head}{{"type":"user","origin":{{"kind":"human"}},"message":{{"content":[{{"type":"text","text":"build an AI tab"}},{{"type":"image","source":{{"data":"{shot}"}}}}]}}}}"#
+        ) + "\n";
         let tail = concat!(
-            r#"ype":"cut off by the byte window"}"#,
-            "\n",
             r#"{"type":"ai-title","aiTitle":"Old title"}"#,
             "\n",
             r#"{"type":"last-prompt","lastPrompt":"continue"}"#,
@@ -2753,7 +2764,11 @@ mod tests {
             r#"{"type":"ai-title","aiTitle":"AI tab IDE interface"}"#,
             "\n",
         );
-        let c = context_from(head, tail, None);
+        // Read from a session file, as the context panel does.
+        let path = std::env::temp_dir().join(format!("kyde-context-{}.jsonl", std::process::id()));
+        std::fs::write(&path, head + tail).unwrap();
+        let c = context_of_file(&path, None);
+        let _ = std::fs::remove_file(&path);
         assert_eq!(c.title.as_deref(), Some("AI tab IDE interface"));
         assert_eq!(c.first_prompt.as_deref(), Some("build an AI tab"));
         assert_eq!(c.last_prompt.as_deref(), Some("continue"));
