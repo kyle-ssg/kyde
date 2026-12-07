@@ -9080,28 +9080,36 @@ impl Kyde {
                             ),
                     ),
             )
-            .children(self.agents.branches.get(wt).map(|b| {
-                div()
-                    .pt_1()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_1()
-                    .text_color(t.secondary_text)
-                    .child(
-                        svg()
-                            .path("icons/git-branch.svg")
-                            .size(px(13.0))
-                            .text_color(t.line_number),
-                    )
-                    .child(SharedString::from(b.clone()))
-            }))
             .child(
                 div()
                     .pt_1()
                     .text_size(px(fs - 1.0))
                     .text_color(t.line_number)
                     .child(SharedString::from(wt.display().to_string())),
+            )
+            // Headed like the sections below: unlabelled, it read as a subtitle.
+            .children(
+                self.agents
+                    .branches
+                    .get(wt)
+                    .map(|b| {
+                        let line = div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
+                            .text_color(t.secondary_text)
+                            .child(
+                                svg()
+                                    .path("icons/git-branch.svg")
+                                    .size(px(13.0))
+                                    .text_color(t.line_number),
+                            )
+                            .child(SharedString::from(b.clone()));
+                        [label("BRANCH"), line]
+                    })
+                    .into_iter()
+                    .flatten(),
             )
             // A scratch folder has no git.
             .when(!self.agents.cfg.is_scratch(wt), |d| {
