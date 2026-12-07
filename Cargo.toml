@@ -189,6 +189,8 @@ objc2-app-kit = { workspace = true, features = [
     "NSAppearance",
     "NSColor",
     "NSColorSpace",
+    "NSControl",
+    "NSSegmentedControl",
     "block2",
     "objc2-core-foundation",
 ] }

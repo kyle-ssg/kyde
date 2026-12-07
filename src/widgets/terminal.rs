@@ -287,13 +287,15 @@ enum Target {
 }
 
 impl Target {
-    /// What a link's text points at: an http(s) URL, else a file path — `~` expanded, and a
-    /// trailing `:line` or `:line:col` taken as the line to open it at.
+    /// What a link's text points at: an http(s) URL, else a file path — `~` expanded, a
+    /// shell's `\ ` read as the space it stands for, and a trailing `:line` or `:line:col`
+    /// taken as the line to open it at.
     fn parse(text: &str) -> Self {
         if text.starts_with("http://") || text.starts_with("https://") {
             return Self::Url(text.to_string());
         }
-        let (mut path, mut line) = (text, None);
+        let text = text.replace("\\ ", " ");
+        let (mut path, mut line) = (text.as_str(), None);
         for _ in 0..2 {
             match path.rsplit_once(':').map(|(p, n)| (p, n.parse::<u32>())) {
                 Some((p, Ok(n))) => (path, line) = (p, Some(n)),
@@ -1847,7 +1849,8 @@ fn link_in(
 /// whole: where the terminal wrapped it, and where an app broke it onto the next row with a
 /// newline of its own (Claude Code's sign-in URL) — see [`run_on`], and [`broken_short`] for
 /// a file path broken short of the edge, which is taken whole when `on_disk` says the path
-/// it then spells is there.
+/// it then spells is there. A path with spaces in its name is taken whole the same way
+/// ([`spaced`]).
 fn row_links(rows: &ScanRows, on_disk: &mut dyn FnMut(&str) -> bool) -> Vec<Pieces> {
     let mut out = Vec::new();
     // The rows joined into one line, and each one's part of it.
@@ -1897,6 +1900,7 @@ fn row_links(rows: &ScanRows, on_disk: &mut dyn FnMut(&str) -> bool) -> Vec<Piec
         // Every link has a `/` in it; most lines have none, and skip the scan.
         if line.contains(&'/') {
             for span in link_spans(&line) {
+                let span = spaced(&line, span, on_disk);
                 out.push(
                     parts
                         .iter()
@@ -1997,6 +2001,60 @@ fn run_on(begins: usize, next: &[char]) -> Option<std::ops::Range<usize>> {
         .then_some(indent..next.len())
 }
 
+/// Most words a file path is followed on through the spaces in its name ([`spaced`]).
+const SPACED_WORDS: usize = 6;
+
+/// The file path `span` of `line` begins, followed on through the spaces in its name
+/// (`/Applications/Adobe Creative Cloud/…`). The scan ends a path at a blank, as it must for
+/// every path with a word after it — only the disk tells the two apart. So it's taken on a
+/// word at a time (up to [`SPACED_WORDS`]) to the longest text `on_disk` says is there, and
+/// only while the path as it stands isn't: a path with prose after it costs one lookup. A
+/// URL, or a path cut short by punctuation, is left as it is.
+fn spaced(
+    line: &[char],
+    span: std::ops::Range<usize>,
+    on_disk: &mut dyn FnMut(&str) -> bool,
+) -> std::ops::Range<usize> {
+    if !matches!(line.get(span.start), Some('/' | '~')) || line.get(span.end) != Some(&' ') {
+        return span;
+    }
+    let text = |end: usize| -> String { line[span.start..end].iter().collect() };
+    if on_disk(&text(span.end)) {
+        return span;
+    }
+    let (mut best, mut at) = (span.end, span.end);
+    for _ in 0..SPACED_WORDS {
+        // One blank between words, as a name has them.
+        if line.get(at) != Some(&' ') || line.get(at + 1).is_none_or(|c| c.is_whitespace()) {
+            break;
+        }
+        let word = at
+            + 1
+            + line[at + 1..]
+                .iter()
+                .take_while(|c| !c.is_whitespace())
+                .count();
+        // As the scan reads a path's end: without the punctuation after it.
+        let mut end = word;
+        while end > at + 1 && trails(line[end - 1]) {
+            end -= 1;
+        }
+        if end > at + 1 && on_disk(&text(end)) {
+            best = end;
+        }
+        at = word;
+    }
+    span.start..best
+}
+
+/// Punctuation after a link that isn't part of it: `see (https://x.com).`
+fn trails(c: char) -> bool {
+    matches!(
+        c,
+        '.' | ',' | ':' | ';' | ')' | ']' | '}' | '"' | '\'' | '>' | '`'
+    )
+}
+
 /// A char a URL or path holds as is — what one broken onto the next row goes on with.
 fn url_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || "-._~:/?#[]@!$&'()*+,;=%".contains(c)
@@ -2022,12 +2080,7 @@ fn link_spans(chars: &[char]) -> impl Iterator<Item = std::ops::Range<usize>> + 
             while start < end && matches!(chars[start], '(' | '[' | '<' | '"' | '\'' | '`') {
                 start += 1;
             }
-            while end > start
-                && matches!(
-                    chars[end - 1],
-                    '.' | ',' | ':' | ';' | ')' | ']' | '}' | '"' | '\'' | '>' | '`'
-                )
-            {
+            while end > start && trails(chars[end - 1]) {
                 end -= 1;
             }
             let token = &chars[start..end];
@@ -4337,6 +4390,45 @@ mod tests {
             Some(file("/tmp/shots/all-cha"))
         );
         assert_eq!(at(1, 4, false), None);
+    }
+
+    /// A path with spaces in its name (#278) is taken whole when the disk has it — the longest
+    /// one the words after it spell, past shorter ones that aren't there — while a path that's
+    /// there with prose after it stays itself.
+    #[test]
+    fn link_in_follows_a_path_through_the_spaces_in_its_name() {
+        let at = |line: &str, col, there: &[&str]| {
+            let chars: Vec<char> = line.chars().collect();
+            link_in(&[(&chars, false)], 0, col, &mut |p| there.contains(&p))
+                .map(|(mut p, t)| (p.remove(0).1, t))
+        };
+        let file = |p: &str| Target::File {
+            path: PathBuf::from(p),
+            line: None,
+        };
+        let app =
+            "/Applications/Utilities/Adobe Creative Cloud/Utils/Creative Cloud Uninstaller.app";
+        let line = format!("use {app}. Or ask IT");
+        let whole = Some((4..4 + app.len(), file(app)));
+        // From its first word or its last, the period after it left out.
+        assert_eq!(at(&line, 6, &[app]), whole);
+        assert_eq!(at(&line, 4 + app.len() - 3, &[app]), whole);
+        // Not on disk: it ends at the first blank, as any path does.
+        assert_eq!(
+            at(&line, 6, &[]),
+            Some((4..33, file("/Applications/Utilities/Adobe")))
+        );
+        let prose = "/tmp/a/b.rs is it";
+        assert_eq!(
+            at(prose, 3, &["/tmp/a/b.rs", "/tmp/a/b.rs is"]),
+            Some((0..11, file("/tmp/a/b.rs")))
+        );
+        // A shell's escaped spaces.
+        let escaped = r"open /tmp/my\ dir/x";
+        assert_eq!(
+            at(escaped, 7, &[r"/tmp/my\ dir/x"]),
+            Some((5..19, file("/tmp/my dir/x")))
+        );
     }
 
     /// Every drawn row is scanned for links each frame (see `prepaint`), joined onto the
