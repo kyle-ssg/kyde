@@ -5664,20 +5664,19 @@ impl Kyde {
     }
 
     /// The sidebar's tabs as the system's own segmented control (`platform::segmented`), which
-    /// `AppKit` draws under this slot. gpui lays out one click target per segment — `(tab, id,
-    /// label, width)` — sharing out any room left over equally, and gives the control the
-    /// same widths, so each click lands on the segment drawn under it.
+    /// `AppKit` draws under this slot. gpui lays out one click target per segment, sharing
+    /// out any room left over equally, and gives the control the same widths, so each click
+    /// lands on the segment drawn under it. A tab's count gets a badge: `AppKit` draws the
+    /// digits with the label, and gpui a veil round them.
     fn render_side_segments(
         &self,
-        segments: Vec<(SideTab, &'static str, String, f32)>,
+        segments: Vec<Segment>,
         tab: SideTab,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        let selected = segments.iter().position(|s| s.0 == tab).unwrap_or(0);
-        let given: Vec<(String, f32)> = segments
-            .iter()
-            .map(|(_, _, label, w)| (label.clone(), *w))
-            .collect();
+        let selected = segments.iter().position(|s| s.tab == tab).unwrap_or(0);
+        let given: Vec<(String, f32)> = segments.iter().map(|s| (s.label.clone(), s.w())).collect();
+        let chip = chrome::side_badge(cx);
         #[cfg(target_os = "macos")]
         crate::platform::segmented::drawn();
         let place = gpui::canvas(
@@ -5708,14 +5707,38 @@ impl Kyde {
             .min_w_0()
             .h(px(SEGMENT_H))
             .child(place)
-            .children(segments.into_iter().map(|(which, id, _, w)| {
+            .children(segments.into_iter().map(|s| {
+                let which = s.tab;
+                // A box as wide as the label, centred as `AppKit` centres the label, puts the
+                // badge round the count in it.
+                let badge = s.badge.map(|(at, w)| {
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .flex_none()
+                        .w(px(s.span))
+                        .child(div().flex_none().w(px(at)))
+                        .child(
+                            div()
+                                .flex_none()
+                                .w(px(w))
+                                .h(px(SEGMENT_BADGE_H))
+                                .rounded_full()
+                                .bg(chip),
+                        )
+                });
                 div()
-                    .id(id)
+                    .id(s.id)
+                    .flex()
+                    .items_center()
+                    .justify_center()
                     .flex_grow()
                     .flex_shrink_0()
-                    .flex_basis(px(w))
+                    .flex_basis(px(s.w()))
                     .h_full()
                     .cursor_pointer()
+                    .children(badge)
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _e, _w, cx| this.agents_show_tab(which, cx)),
@@ -5785,20 +5808,28 @@ impl Kyde {
             };
             18.0 + text_w(label, fs) + badge
         };
-        // A segment's: its label (with its count) at the control's own 13 pt, padded as
-        // `AppKit` pads it.
-        let segment = |label: &str, count: usize| {
-            let label = segment_label(label, count);
-            let w = text_w(&label, 13.0) + SEGMENT_PAD;
-            (label, w)
+        // A tab as a segment: its label (with its count), measured as the control sets it.
+        #[cfg(target_os = "macos")]
+        let label_w = |s: &str| crate::platform::segmented::label_width(s);
+        #[cfg(not(target_os = "macos"))]
+        let label_w = |s: &str| text_w(s, 13.0);
+        let segment = |tab: SideTab, id: &'static str, name: &str| {
+            let (label, span, badge) = segment_label(name, total(tab), &label_w);
+            Segment {
+                tab,
+                id,
+                label,
+                span,
+                badge,
+            }
         };
         let widths: Vec<(f32, f32)> = SIDE_TABS
             .iter()
-            .map(|(which, _, full, short)| {
-                let n = total(*which);
+            .map(|&(which, id, full, short)| {
                 if native {
-                    (segment(full, n).1, segment(short, n).1)
+                    (segment(which, id, full).w(), segment(which, id, short).w())
                 } else {
+                    let n = total(which);
                     (pill_w(full, n), pill_w(short, n))
                 }
             })
@@ -5917,8 +5948,7 @@ impl Kyde {
                                 .iter()
                                 .map(|&i| {
                                     let (which, id, label) = pick(i);
-                                    let (label, w) = segment(label, total(which));
-                                    (which, id, label, w)
+                                    segment(which, id, label)
                                 })
                                 .collect();
                             d.child(self.render_side_segments(segments, tab, cx))
@@ -10239,16 +10269,68 @@ fn agents_pending_row(
 const SEGMENT_H: f32 = 24.0;
 
 /// What `AppKit` puts round a segment's label at the regular size, measured (`sizeToFit` less
-/// the label, 24.1–24.4 pt), with a point to spare so a label gpui measures isn't cut short.
+/// the label, 24.1–24.4 pt), with a point to spare.
 const SEGMENT_PAD: f32 = 26.0;
 
-/// A sidebar tab's segment label: its name, and its count when it has one.
-fn segment_label(label: &str, count: usize) -> String {
-    if count > 0 {
-        format!("{label} {count}")
-    } else {
-        label.to_string()
+/// Between a segment's name and its count's badge, and between the badge's edge and its
+/// digits; and the badge's height.
+const SEGMENT_BADGE_GAP: f32 = 5.0;
+const SEGMENT_BADGE_PAD: f32 = 5.0;
+const SEGMENT_BADGE_H: f32 = 16.0;
+
+/// One of the sidebar's tabs as a segment of the system's control (`render_side_segments`).
+struct Segment {
+    tab: SideTab,
+    id: &'static str,
+    /// What `AppKit` draws: the tab's name, and its count when it has one.
+    label: String,
+    /// How wide that label sets.
+    span: f32,
+    /// The badge behind the count: how far into the label it starts, and its width.
+    badge: Option<(f32, f32)>,
+}
+
+impl Segment {
+    /// The segment's width: its label, padded as `AppKit` pads it.
+    fn w(&self) -> f32 {
+        self.span + SEGMENT_PAD
     }
+}
+
+/// A sidebar tab's segment label, how wide it sets, and — when the tab has a count — where
+/// in it the count's badge lies: (start, width). `AppKit` draws the count as it does the
+/// name, so it is the label's colour whatever the segment's state; gpui draws only the
+/// badge's fill round it. The spaces before and after the count are the badge's room: the
+/// control centres the whole string, trailing spaces included (measured), which centres the
+/// name and its badge as one. `text_w` measures a string as the control sets it.
+fn segment_label(
+    name: &str,
+    count: usize,
+    text_w: &impl Fn(&str) -> f32,
+) -> (String, f32, Option<(f32, f32)>) {
+    let name_w = text_w(name);
+    if count == 0 {
+        return (name.to_string(), name_w, None);
+    }
+    let digits = count.to_string();
+    let digits_w = text_w(&digits);
+    let space = text_w(" ").max(1.0);
+    let before = ((SEGMENT_BADGE_GAP + SEGMENT_BADGE_PAD) / space)
+        .round()
+        .max(1.0);
+    let after = (SEGMENT_BADGE_PAD / space).round();
+    (
+        format!(
+            "{name}{}{digits}{}",
+            " ".repeat(before as usize),
+            " ".repeat(after as usize)
+        ),
+        name_w + (before + after) * space + digits_w,
+        Some((
+            name_w + before * space - SEGMENT_BADGE_PAD,
+            digits_w + 2.0 * SEGMENT_BADGE_PAD,
+        )),
+    )
 }
 
 /// The sidebar's tabs, in order: (tab, element id, label, short label for a narrow sidebar).
@@ -11293,6 +11375,29 @@ mod tests {
         assert_eq!(fit_tabs(200.0, &w, 3, 2.0, 22.0), (vec![0, 1, 2, 3], true));
         // Room for two short tabs beside the ▾: CI (active) stays, PRs + Issues go.
         assert_eq!(fit_tabs(110.0, &w, 3, 2.0, 22.0), (vec![0, 3], true));
+    }
+
+    /// A segment's badge lies round its count as the label sets it, with the same room either
+    /// side of the digits; a tab with no count is its name alone.
+    #[test]
+    fn segment_badge_lies_round_its_count() {
+        let text_w = |s: &str| s.len() as f32 * 6.0;
+        assert_eq!(segment_label("CI", 0, &text_w), ("CI".into(), 12.0, None));
+        let (label, span, badge) = segment_label("CI", 12, &text_w);
+        let (at, w) = badge.unwrap();
+        let near = |a: f32, b: f32| (a - b).abs() < 0.01;
+        let digits = label.find("12").unwrap();
+        assert!(
+            digits > "CI".len() && near(span, text_w(&label)),
+            "{label:?} {span}"
+        );
+        // The same room either side of the digits, and no wider than the label's blanks.
+        assert!(
+            near(at + SEGMENT_BADGE_PAD, text_w(&label[..digits])),
+            "{at}"
+        );
+        assert!(near(w, text_w("12") + 2.0 * SEGMENT_BADGE_PAD), "{w}");
+        assert!(at + w <= span + SEGMENT_BADGE_PAD, "{at} {w} {span}");
     }
 
     /// The AI's "is this done?" question describes the tab's own session, not the newest in

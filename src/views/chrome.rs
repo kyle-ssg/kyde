@@ -74,6 +74,13 @@ pub(crate) fn side_hover(cx: &gpui::App) -> kyde_color::Color {
     }
 }
 
+/// The fill of a count's badge on the system sidebar's tabs: a veil a little stronger than a
+/// selected row's, so it shows on the selected segment too — whatever the system fills that
+/// with — and under the count the system draws in it.
+pub(crate) fn side_badge(_cx: &gpui::App) -> kyde_color::Color {
+    veil(0.16, 0.1)
+}
+
 /// A side panel's tree lines: over glass a veil that reads on any backdrop, else the dim grey
 /// drawn faintly.
 pub(crate) fn side_line(cx: &gpui::App) -> kyde_color::Color {
