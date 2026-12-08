@@ -45,6 +45,13 @@ See [RELEASING.md](RELEASING.md) for how releases are cut.
 * use the system command shell when opening the embedded terminal on Windows
 * **linux:** the AppImage starts on glibc 2.35 and newer (Ubuntu 22.04, Debian 12, Linux Mint 21), not only on 2.39+
 
+## [2.25.4](https://github.com/kyle-ssg/kyde/compare/kyde-v2.25.3...kyde-v2.25.4) (2026-12-08)
+
+
+### Bug Fixes
+
+* **agents:** the tab badges sit after the name in release builds, and load up front ([#300](https://github.com/kyle-ssg/kyde/issues/300)) ([eafd2d9](https://github.com/kyle-ssg/kyde/commit/eafd2d923131a9db660ea6e0eda5cfeb6a0ff704))
+
 ## [2.25.3](https://github.com/kyle-ssg/kyde/compare/kyde-v2.25.2...kyde-v2.25.3) (2026-12-08)
 
 
