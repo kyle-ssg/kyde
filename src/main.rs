@@ -9412,6 +9412,7 @@ mod gpui_smoke_tests {
                 let done = agents::WtGit {
                     landed: true,
                     same: 1,
+                    in_pr: true,
                     ..agents::WtGit::default()
                 };
                 assert_eq!(g, done);
@@ -9476,6 +9477,59 @@ mod gpui_smoke_tests {
                     k.agents_finished_worktrees().contains(&wt),
                     "merged and done, not looked at: the Clean Up window ticks it"
                 );
+            })
+            .unwrap();
+    }
+
+    /// A project's own checkout is never removed, so once its branch's PR is merged its
+    /// resting tab is what's finished — at once, not after the quiet spell that resuming its
+    /// session restarted — and its row carries the merged mark. Work made since the merge
+    /// takes both away.
+    #[cfg(feature = "terminal")]
+    #[gpui::test]
+    fn agents_cleanup_marks_the_own_checkout_once_its_pr_is_merged(cx: &mut TestAppContext) {
+        let (handle, dir) = boot(cx);
+        handle
+            .update(cx, |k, _w, cx| {
+                k.agents.cfg.command = "true".into(); // never launch a real agent in tests
+                k.switch_mode(Mode::Agents, cx);
+                k.agents_add_space(dir.clone(), cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        handle
+            .update(cx, |k, _w, cx| {
+                k.agents.branches.insert(dir.clone(), "task".into());
+                let heads = [("task".to_string(), "abc123".to_string())].into();
+                k.agents
+                    .merged
+                    .insert(dir.clone(), (std::time::Instant::now(), heads));
+                // Just resumed: at rest, too fresh for the cleanup's other rules.
+                let mut sweep = |k: &mut Kyde, in_pr| {
+                    let g = agents::WtGit {
+                        in_pr,
+                        ..agents::WtGit::default()
+                    };
+                    k.agents.git.insert(dir.clone(), g);
+                    let t = &mut k.agents.tabs.get_mut(&dir).unwrap().tabs[0];
+                    t.unseen = false;
+                    t.shown = agents::AgentState::Idle;
+                    t.last_active = std::time::Instant::now();
+                    t.last_output = Some(t.last_active);
+                    k.agents_apply_sweep(agents::SweepFound::default(), true, cx);
+                    k.agents.tabs[&dir].tabs[0].verdict.clone()
+                };
+                assert_eq!(
+                    sweep(k, false),
+                    None,
+                    "commits since the merge: not finished"
+                );
+                assert!(!k.agents_home_merged(&dir));
+                assert_eq!(
+                    sweep(k, true).as_deref(),
+                    Some("its pull request is merged")
+                );
+                assert!(k.agents_home_merged(&dir), "its row gets the merged mark");
             })
             .unwrap();
     }

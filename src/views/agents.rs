@@ -673,6 +673,16 @@ impl Kyde {
         heads.get(self.agents.branches.get(wt)?).map(String::as_str)
     }
 
+    /// `wt` is a project's own checkout, on a branch whose pull request is merged, with
+    /// nothing made since. It's never removed, so that's when its row is marked and its tabs
+    /// are done with — not merely for being on a branch that merged once (a long-lived one
+    /// merges again and again).
+    pub(crate) fn agents_home_merged(&self, wt: &Path) -> bool {
+        self.agents.cfg.space_of(wt).is_some_and(|s| s.path == wt)
+            && self.agents_pr_head(wt).is_some()
+            && self.agents.git.get(wt).is_some_and(|g| g.in_pr)
+    }
+
     /// Re-read each git project's merged pull requests in the background — one `gh` call
     /// each, at most every [`MERGED_EVERY`] (a failed one waits as long) — and which of its
     /// worktrees have nothing past theirs. The rows' merged mark, the Clean Up window and
@@ -754,7 +764,11 @@ impl Kyde {
         for f in found {
             self.agents.merged.insert(f.space, (now, f.heads));
             for wt in f.within {
-                if let Some(g) = self.agents.git.get_mut(&wt).filter(|g| g.ahead > 0) {
+                let Some(g) = self.agents.git.get_mut(&wt) else {
+                    continue;
+                };
+                g.in_pr = true;
+                if g.ahead > 0 {
                     g.ahead = 0;
                     g.landed = true;
                 }
@@ -4645,6 +4659,13 @@ impl Kyde {
             .filter(|wt| self.agents_wt_merged(wt))
             .cloned()
             .collect();
+        // Projects' own checkouts with nothing left of a merged pull request.
+        let merged_home: std::collections::HashSet<PathBuf> = merged
+            .iter()
+            .filter(|wt| self.agents_home_merged(wt))
+            .filter(|wt| self.agents.git.get(*wt).is_some_and(|g| g.settled()))
+            .cloned()
+            .collect();
         let visible = self.agents_visible_tab().map(|(w, i)| (w.to_path_buf(), i));
         let (rules, hours) = (self.agents.cfg.cleanup, self.agents.cfg.idle_hours);
         let mut closing: Vec<(PathBuf, std::time::SystemTime)> = Vec::new();
@@ -4663,6 +4684,8 @@ impl Kyde {
                         .unwrap_or(false),
                     unused: !t.used,
                     merged: merged.contains(wt),
+                    merged_at_rest: merged_home.contains(wt)
+                        && matches!(t.shown, AgentState::Idle | AgentState::None),
                     clean: found.clean.get(wt).copied().unwrap_or(false),
                     ai_done: t.ai.as_ref().and_then(|a| a.done.clone()),
                 };
@@ -8501,8 +8524,13 @@ impl Kyde {
             .map(|d| d.debug_selector(|| format!("{ns}-ci-{}", leaf_name(wt))));
         let badges = (fields.git && !empty)
             .then(|| {
-                // A project's own checkout isn't closed: only linked worktrees get the mark.
-                let merged = !is_default && self.agents_pr_head(wt).is_some();
+                // A project's own checkout isn't removed: its mark is for its tabs, and only
+                // while nothing there was made since the merge.
+                let merged = if is_default {
+                    self.agents_home_merged(wt)
+                } else {
+                    self.agents_pr_head(wt).is_some()
+                };
                 git_badges((ns, id), self.agents.git.get(wt), merged)
             })
             .flatten()
