@@ -100,6 +100,7 @@ fn done_question(wt: &Path, ask: &DoneAsk) -> String {
         &field(ctx.as_ref().and_then(|c| c.title.as_ref())),
         &field(ctx.as_ref().and_then(|c| c.first_prompt.as_ref())),
         &field(ctx.as_ref().and_then(|c| c.last_prompt.as_ref())),
+        ctx.as_ref().is_some_and(|c| c.woke_itself),
         &ask.git,
         &ask.tail,
     )
