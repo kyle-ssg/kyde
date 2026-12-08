@@ -45,6 +45,9 @@ const SUB_AGE_TICKS: u32 = 15;
 #[cfg(feature = "terminal")]
 const GH_EVERY_TICKS: u32 = 2 * 60;
 const GH_STALE: Duration = Duration::from_mins(1);
+/// How old the lists of a GitHub tab not on show may get before they're fetched again for
+/// its badge (`agents_refresh_gh_badges`): as often as the shown tab's.
+const GH_BADGE_EVERY: Duration = Duration::from_mins(2);
 /// Agent titles/context: re-read every 5 minutes…
 #[cfg(feature = "terminal")]
 const CONTEXT_EVERY_TICKS: u32 = 5 * 60;
@@ -147,6 +150,7 @@ impl Kyde {
         self.agents_refresh_branches(cx);
         self.agents_refresh_contexts(cx);
         self.agents_sync_mains(cx);
+        self.agents_refresh_gh_badges(cx);
         cx.notify();
     }
 
@@ -1494,6 +1498,38 @@ impl Kyde {
             .collect();
         for space in all {
             self.agents_fetch_gh(space, tab, quiet, cx);
+        }
+    }
+
+    /// Keep the badges of the GitHub tabs not on show current (the shown one refreshes
+    /// itself): load each one's lists as the view opens, and again once they're
+    /// `GH_BADGE_EVERY` old — a count shouldn't wait for its tab to be clicked.
+    fn agents_refresh_gh_badges(&mut self, cx: &mut Context<Self>) {
+        for tab in [SideTab::Issues, SideTab::Prs, SideTab::Ci] {
+            let fresh = self
+                .agents
+                .gh_fetched
+                .get(&tab)
+                .is_some_and(|at| at.elapsed() < GH_BADGE_EVERY);
+            if tab == self.agents.side_tab || fresh {
+                continue;
+            }
+            self.agents.gh_fetched.insert(tab, Instant::now());
+            // No `gh` from a test run (as `agents_refresh_merged`): its processes would shift
+            // when the tests' other background work lands.
+            if cfg!(test) {
+                continue;
+            }
+            let all: Vec<PathBuf> = self
+                .agents
+                .cfg
+                .spaces
+                .iter()
+                .map(|s| s.path.clone())
+                .collect();
+            for space in all {
+                self.agents_fetch_gh(space, tab, true, cx);
+            }
         }
     }
 
@@ -3469,6 +3505,9 @@ impl Kyde {
         };
         if self.mode == Mode::Agents && gh_tab != SideTab::Code && ticks.is_multiple_of(every) {
             self.agents_refresh_gh(gh_tab, true, cx);
+        }
+        if self.mode == Mode::Agents {
+            self.agents_refresh_gh_badges(cx);
         }
         // The Code tab's rows show their branch's CI.
         if self.mode == Mode::Agents && gh_tab == SideTab::Code {
@@ -10333,6 +10372,10 @@ const SEGMENT_BADGE_PAD: f32 = 4.0;
 const SEGMENT_BADGE_H: f32 = 15.0;
 const SEGMENT_BADGE_FS: f32 = 11.0;
 
+/// What ends a segment label with a badge, after its blanks (see `segment_label`): a
+/// zero-width joiner.
+const SEGMENT_END: char = '\u{200D}';
+
 /// One of the sidebar's tabs as a segment of the system's control (`render_side_segments`).
 struct Segment {
     tab: SideTab,
@@ -10364,9 +10407,15 @@ fn segment_badge_w(digits_w: f32) -> f32 {
 /// where in it the badge lies: (start, width). `AppKit` draws only the name; the spaces after
 /// it are the badge's room, which gpui fills with the badge and its digits, centred in it
 /// (the digits are smaller than the control can set them). The control centres the whole
-/// string, trailing spaces included (measured), which centres the name and its badge as one;
-/// whatever room the whole spaces leave over goes half either side of the badge. `text_w`
-/// measures a string as the control sets it.
+/// string, which centres the name and its badge as one; whatever room the whole spaces leave
+/// over goes half either side of the badge. `text_w` measures a string as the control sets
+/// it.
+///
+/// The blanks end in a zero-width joiner ([`SEGMENT_END`]), so they aren't trailing: `AppKit`
+/// in an app linked against the macOS 15 SDK (Kyde's releases) drops trailing whitespace
+/// before it centres a label — non-breaking spaces, a word joiner and a zero-width space
+/// too — which put the badge over the name; linked against 26+ it keeps them. The joiner
+/// clings to the last space, sets no width and draws nothing (measured, linked against each).
 fn segment_label(
     name: &str,
     badge_w: Option<f32>,
@@ -10381,7 +10430,7 @@ fn segment_label(
     let room = blanks * space;
     let slack = room - SEGMENT_BADGE_GAP - badge_w;
     (
-        format!("{name}{}", " ".repeat(blanks as usize)),
+        format!("{name}{}{SEGMENT_END}", " ".repeat(blanks as usize)),
         name_w + room,
         Some((name_w + SEGMENT_BADGE_GAP + slack / 2.0, badge_w)),
     )
@@ -11433,7 +11482,8 @@ mod tests {
 
     /// A segment's badge lies in the blanks the label leaves after the name — past the gap,
     /// with as much of the blanks' spare room after it as before — and the system draws the
-    /// name alone; a tab with no count is its name alone.
+    /// name alone, its blanks ended by the joiner that keeps an app built against the 15 SDK
+    /// centring them; a tab with no count is its name alone.
     #[test]
     fn segment_badge_lies_in_the_blanks_after_the_name() {
         let text_w = |s: &str| s.len() as f32 * 4.0;
@@ -11441,8 +11491,9 @@ mod tests {
         let (label, span, badge) = segment_label("CI", Some(segment_badge_w(13.0)), &text_w);
         let (at, w) = badge.unwrap();
         let near = |a: f32, b: f32| (a - b).abs() < 0.01;
+        let blanks = label.strip_suffix(SEGMENT_END).unwrap();
         assert!(
-            label.trim_end() == "CI" && near(span, text_w(&label)),
+            blanks.trim_end() == "CI" && near(span, text_w(blanks)),
             "{label:?} {span}"
         );
         assert!(near(w, 13.0 + 2.0 * SEGMENT_BADGE_PAD), "{w}");

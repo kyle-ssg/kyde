@@ -8223,6 +8223,28 @@ mod gpui_smoke_tests {
             .unwrap();
     }
 
+    /// Entering the Agents view loads every GitHub tab's lists, not only the one on show, so
+    /// each tab's count is there before it's clicked. (A test run asks `gh` for none of them:
+    /// it checks each tab was loaded.)
+    #[cfg(feature = "terminal")]
+    #[gpui::test]
+    fn agents_view_loads_every_tabs_counts(cx: &mut TestAppContext) {
+        let (handle, _dir) = boot(cx);
+        handle
+            .update(cx, |k, _w, cx| {
+                k.switch_mode(Mode::Agents, cx);
+                assert!(k.agents.side_tab == SideTab::Code);
+                for (tab, name) in [
+                    (SideTab::Issues, "issues"),
+                    (SideTab::Prs, "pull requests"),
+                    (SideTab::Ci, "CI"),
+                ] {
+                    assert!(k.agents.gh_fetched.contains_key(&tab), "{name}");
+                }
+            })
+            .unwrap();
+    }
+
     /// A rename field opens focused with its name selected, so the first key typed replaces
     /// it (#229) — here New Group, picked from the ⊕ menu with real clicks.
     #[cfg(feature = "terminal")]
