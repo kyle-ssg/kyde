@@ -978,49 +978,106 @@ impl Repo {
             .ok()
     }
 
-    /// How many of `files` (working-tree files, as paths from the repository root) are
-    /// `rev`'s copy of the same path, byte for byte — deleting those loses nothing `rev`
-    /// doesn't have. Compared as git would store them (line-ending and filter attributes
-    /// applied). `0` when it can't be told.
-    pub fn same_as(&self, rev: &str, files: &[&Path]) -> usize {
+    /// Which of `files` (working-tree files, as paths from the repository root) hold nothing
+    /// `rev` doesn't have — dropping them loses nothing. Each is `rev`'s copy of the
+    /// same path, byte for byte, or a version that path took in one of `rev`'s commits HEAD
+    /// lacks (a checkout behind its mainline, holding changes that landed there since), or
+    /// it's gone and one of those commits deleted it. Compared as git would store them
+    /// (line-ending and filter attributes applied). A file staged and then changed again is
+    /// never among them: its staged copy may be its own. None when it can't be told.
+    pub fn already_in(&self, rev: &str, files: &[&Path]) -> Vec<PathBuf> {
+        use std::collections::{HashMap, HashSet};
+        /// The blob git gives the absent side of a change (a deleted file's new side).
+        const ABSENT: &str = "0000000000000000000000000000000000000000";
         let Ok(rev) = valid_ref(rev) else {
-            return 0;
+            return Vec::new();
         };
         let paths: Vec<String> = files
             .iter()
             .map(|p| p.to_string_lossy().into_owned())
             .collect();
         if paths.is_empty() {
-            return 0;
+            return Vec::new();
         }
-        // `rev`'s files at those paths, as `<mode> blob <oid>\t<path>` records.
-        let mut args = vec!["ls-tree", "-z", rev, "--"];
-        args.extend(paths.iter().map(String::as_str));
-        let Ok(listed) = git(&self.root, &args) else {
-            return 0;
+        let with_paths = |head: &[&str]| {
+            let mut args = head.to_vec();
+            args.push("--");
+            args.extend(paths.iter().map(String::as_str));
+            git(&self.root, &args).ok()
         };
-        let theirs: Vec<(&str, &str)> = listed
+        // Every version `rev` has of each path: its own copy (`<mode> blob <oid>\t<path>`)…
+        let mut known: HashMap<&str, HashSet<&str>> = HashMap::new();
+        let Some(listed) = with_paths(&["ls-tree", "-z", rev]) else {
+            return Vec::new();
+        };
+        for rec in listed.split('\0') {
+            let Some((meta, path)) = rec.split_once('\t') else {
+                continue;
+            };
+            let mut it = meta.split(' ');
+            if let (Some(mode), Some("blob"), Some(oid)) = (it.next(), it.next(), it.next()) {
+                if mode.starts_with("100") {
+                    known.entry(path).or_default().insert(oid);
+                }
+            }
+        }
+        // …and the ones its commits past HEAD gave it (`:<mode> <mode> <old> <new> <status>`,
+        // then the path).
+        let range = format!("HEAD..{rev}");
+        let log = with_paths(&[
+            "log",
+            "--raw",
+            "-z",
+            "--no-abbrev",
+            "--no-renames",
+            "--format=",
+            &range,
+        ])
+        .unwrap_or_default();
+        let mut recs = log.split('\0').map(str::trim_start);
+        while let Some(rec) = recs.next() {
+            let Some(meta) = rec.strip_prefix(':') else {
+                continue;
+            };
+            let Some(path) = recs.next() else { break };
+            if let Some(oid) = meta.split(' ').nth(3) {
+                known.entry(path).or_default().insert(oid);
+            }
+        }
+        // Staged, then changed again: its staged copy is neither HEAD's nor what's on disk.
+        let staged = with_paths(&["diff", "--cached", "--name-only", "-z"]).unwrap_or_default();
+        let unstaged = with_paths(&["diff", "--name-only", "-z"]).unwrap_or_default();
+        let unstaged: HashSet<&str> = unstaged.split('\0').collect();
+        let twice: HashSet<&str> = staged
             .split('\0')
-            .filter_map(|rec| {
-                let (meta, path) = rec.split_once('\t')?;
-                let mut it = meta.split(' ');
-                let (mode, kind, oid) = (it.next()?, it.next()?, it.next()?);
-                (kind == "blob" && mode.starts_with("100")).then_some((path, oid))
-            })
+            .filter(|p| !p.is_empty() && unstaged.contains(p))
             .collect();
-        if theirs.is_empty() {
-            return 0;
+        let (present, gone): (Vec<&str>, Vec<&str>) = paths
+            .iter()
+            .map(String::as_str)
+            .filter(|p| known.contains_key(p) && !twice.contains(p))
+            .partition(|p| self.root.join(p).exists());
+        // Gone from disk, and gone in `rev` too.
+        let mut found: Vec<PathBuf> = gone
+            .into_iter()
+            .filter(|p| known.get(p).is_some_and(|k| k.contains(ABSENT)))
+            .map(PathBuf::from)
+            .collect();
+        if present.is_empty() {
+            return found;
         }
-        // The same paths here, hashed the way `git add` would store them.
+        // The rest, hashed the way `git add` would store them.
         let mut args = vec!["hash-object", "--"];
-        args.extend(theirs.iter().map(|(path, _)| *path));
-        let Ok(ours) = git(&self.root, &args) else {
-            return 0;
-        };
-        ours.lines()
-            .zip(&theirs)
-            .filter(|(mine, (_, oid))| mine == oid)
-            .count()
+        args.extend(present.iter().copied());
+        if let Ok(ours) = git(&self.root, &args) {
+            found.extend(
+                ours.lines()
+                    .zip(&present)
+                    .filter(|(mine, p)| known.get(*p).is_some_and(|k| k.contains(mine)))
+                    .map(|(_, p)| PathBuf::from(p)),
+            );
+        }
+        found
     }
 
     /// Refresh one remote-tracking branch (`origin/main` → `git fetch origin main`). Never
@@ -2464,6 +2521,57 @@ mod tests {
         // New work on the branch isn't on main.
         commit("a.txt", "3\n");
         assert!(!repo.landed_on("main"));
+        let _ = fs::remove_dir_all(&work);
+    }
+
+    /// A checkout behind main, holding changes that have landed there since — the version
+    /// a commit on main gave each file, though main has moved on past it — has nothing of
+    /// its own in them. A real edit does, and so does a file staged and then changed again.
+    #[test]
+    fn already_in_finds_changes_main_already_has() {
+        use std::fs;
+        let g = |dir: &Path, args: &[&str]| {
+            git(dir, args).unwrap_or_else(|e| panic!("git {args:?} failed: {e}"))
+        };
+        let work = std::env::temp_dir().join(format!("kyde-same-as-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&work);
+        fs::create_dir_all(&work).unwrap();
+        g(&work, &["init", "-b", "main"]);
+        g(&work, &["config", "user.email", "t@example.com"]);
+        g(&work, &["config", "user.name", "Test"]);
+        g(&work, &["config", "commit.gpgsign", "false"]);
+        let commit = |file: &str, text: &str| {
+            fs::write(work.join(file), text).unwrap();
+            g(&work, &["add", "-A"]);
+            g(&work, &["commit", "-m", file]);
+        };
+        for f in ["a.txt", "b.txt", "c.txt"] {
+            commit(f, "old\n");
+        }
+        g(&work, &["branch", "behind"]);
+        // Main lands a change to `a`, then moves on past it.
+        commit("a.txt", "landed\n");
+        commit("a.txt", "landed\nand more\n");
+        g(&work, &["update-ref", "refs/remotes/origin/main", "main"]);
+        // The checkout behind still holds the landed version, uncommitted.
+        g(&work, &["checkout", "-q", "behind"]);
+        fs::write(work.join("a.txt"), "landed\n").unwrap();
+        let repo = Repo::discover(&work).unwrap();
+        let a = Path::new("a.txt");
+        assert_eq!(repo.already_in("origin/main", &[a]), [a]);
+        // A real edit is its own.
+        fs::write(work.join("b.txt"), "mine\n").unwrap();
+        assert_eq!(
+            repo.already_in("origin/main", &[a, Path::new("b.txt")]),
+            [a]
+        );
+        // Staged, then put back to main's version: the staged copy is its own.
+        fs::write(work.join("c.txt"), "staged\n").unwrap();
+        g(&work, &["add", "c.txt"]);
+        fs::write(work.join("c.txt"), "old\n").unwrap();
+        assert!(repo
+            .already_in("origin/main", &[Path::new("c.txt")])
+            .is_empty());
         let _ = fs::remove_dir_all(&work);
     }
 
