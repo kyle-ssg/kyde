@@ -1061,14 +1061,23 @@ fn claude_bin() -> std::path::PathBuf {
 /// tab has gone quiet, so the latest prompt is usually answered on screen already: the
 /// question says so, or the model reads that prompt as still pending. And "committed" is
 /// spelled out as nothing left uncommitted, or a question answered with no change to commit
-/// reads as unfinished work.
+/// reads as unfinished work. When a background task ended and woke the agent since
+/// ([`AgentContext::woke_itself`]), the screen ends with that turn instead, the answer
+/// scrolled off: the question says that too, or the latest prompt reads as never answered.
 pub(crate) fn done_prompt(
     title: &str,
     task: &str,
     latest: &str,
+    woke_itself: bool,
     git: &str,
     terminal_tail: &str,
 ) -> String {
+    let answered = if woke_itself {
+        " (answered: since then a background task the agent had left running ended and \
+         started a turn of its own, so the terminal ends with that turn, not the answer)"
+    } else {
+        ""
+    };
     format!(
         "You're deciding whether an AI coding agent's terminal tab can be closed. Done means: \
          its task is finished (or abandoned), nothing is waiting on the user (no question, \
@@ -1079,7 +1088,7 @@ pub(crate) fn done_prompt(
          or uncommitted unfinished work. The agent has printed nothing for a while: when \
          the terminal ends with its reply to the latest prompt, that prompt has been \
          answered, it isn't waiting.\n\n\
-         Title: {title}\nTask: {task}\nLatest prompt: {latest}\nGit: {git}\n\
+         Title: {title}\nTask: {task}\nLatest prompt: {latest}{answered}\nGit: {git}\n\
          Last lines of the terminal:\n{terminal_tail}\n\n\
          Reply with ONLY JSON: {{\"done\": true|false, \"reason\": \"<8 words>\"}}"
     )
@@ -1516,6 +1525,10 @@ pub(crate) struct AgentContext {
     pub first_prompt: Option<String>,
     /// The latest prompt.
     pub last_prompt: Option<String>,
+    /// Its latest turn wasn't started by you: a background task it had left running ended (a
+    /// dev server stopping, a CI watch finishing) and woke it — after `last_prompt` was
+    /// answered, so its screen ends with that turn, not the answer.
+    pub woke_itself: bool,
     /// When the session was last written.
     pub updated: Option<std::time::SystemTime>,
     /// The session's id — what `--resume` reopens.
@@ -1670,9 +1683,25 @@ pub(crate) fn context_from(
             .map(|l| String::from_utf8_lossy(&l).into_owned())
             .filter(|l| l.contains("\"type\":\"user\""))
             .find_map(|l| human_prompt(&l)),
+        woke_itself: woke_itself(tail),
         updated,
         session: None,
     }
+}
+
+/// Whether the session's latest turn began with a background task's notification rather than
+/// with you: Claude Code marks each entry that starts a turn with its `origin` (`human`, or
+/// `task-notification` when a task it left running ended), and the newest one in `tail` says.
+/// Tool results carry none.
+fn woke_itself(tail: &str) -> bool {
+    tail.lines()
+        .rev()
+        .filter(|l| l.contains("\"type\":\"user\"") && l.contains("\"origin\""))
+        .find_map(|l| {
+            let v: serde_json::Value = serde_json::from_str(l).ok()?;
+            Some(v.get("origin")?.get("kind")?.as_str()? == "task-notification")
+        })
+        .unwrap_or(false)
 }
 
 /// The text of a session line if it's a prompt a human typed — not a slash command, a
@@ -2848,6 +2877,25 @@ mod tests {
                 .map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())),
             Some(Some("-Users-k--herdr-wt-a".into()))
         );
+    }
+
+    /// A background task ending wakes the agent for a turn of its own after it answered your
+    /// latest prompt: the AI check has to be told, or that prompt reads as never answered.
+    #[test]
+    fn context_tells_a_background_wakeup_from_your_prompt() {
+        let typed =
+            r#"{"type":"user","origin":{"kind":"human"},"message":{"content":"ci failed?"}}"#;
+        let result =
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","content":"ok"}]}}"#;
+        let woke = r#"{"type":"user","origin":{"kind":"task-notification","producer":"session-task"},"message":{"content":"<task-notification>dev server exited</task-notification>"}}"#;
+        let woke_itself =
+            |lines: &[&str]| context_from(std::io::empty(), &lines.join("\n"), None).woke_itself;
+        assert!(!woke_itself(&[typed, result]));
+        assert!(
+            woke_itself(&[typed, result, woke, result]),
+            "its tools ran in that turn"
+        );
+        assert!(!woke_itself(&[woke, typed]), "you've typed since");
     }
 
     #[test]
