@@ -1301,9 +1301,9 @@ pub(crate) struct WtGit {
     /// (squash-merged elsewhere, or in its branch's merged pull request) — finished, nothing
     /// to push.
     pub landed: bool,
-    /// Untracked files left out of `changed`: each is the remote mainline's copy of that
-    /// path, byte for byte (a generated file the mainline has too), so removing the worktree
-    /// loses nothing with them.
+    /// Changed files left out of `changed`: each holds nothing the remote mainline doesn't
+    /// (`kyde_git::Repo::same_as`) — a generated file it has too, or changes that landed
+    /// there since this checkout's HEAD — so removing the worktree loses nothing with them.
     pub same: usize,
     /// HEAD is in its branch's merged pull request: nothing here was made since the merge.
     pub in_pr: bool,
@@ -1339,16 +1339,37 @@ pub(crate) fn git_tip(g: WtGit, merged: bool) -> String {
     };
     if g.same > 0 {
         tip.push_str(&format!(
-            " · {} not counted: the same as main's",
-            count(g.same, "untracked file")
+            " · {} not counted: main has them already",
+            count(g.same, "changed file")
         ));
     }
     tip
 }
 
-/// The most untracked files [`read_git`] compares with the mainline's copies — past that
-/// the worktree plainly has work in it.
+/// The most changed files [`landed_changes`] compares with the mainline's versions — past
+/// that the worktree plainly has work in it.
 const SAME_CHECK_MAX: usize = 100;
+
+/// Which of `files` (a worktree's changes) hold nothing `mainline` lacks
+/// (`kyde_git::Repo::already_in`): a generated file it has too, or changes that landed there
+/// since HEAD. A rename or a conflict is work of its own; past [`SAME_CHECK_MAX`] none are
+/// checked. Runs git: call it off the UI thread.
+fn landed_changes(
+    repo: &kyde_git::Repo,
+    mainline: &str,
+    files: &[kyde_git::ChangedFile],
+) -> Vec<std::path::PathBuf> {
+    use kyde_git::FileStatus::{Added, Deleted, Modified, Untracked};
+    let candidates: Vec<&std::path::Path> = files
+        .iter()
+        .filter(|f| matches!(f.status, Added | Deleted | Modified | Untracked))
+        .map(|f| f.path.as_path())
+        .collect();
+    if candidates.is_empty() || candidates.len() > SAME_CHECK_MAX {
+        return Vec::new();
+    }
+    repo.already_in(mainline, &candidates)
+}
 
 /// Read worktree `wt`'s branch + [`WtGit`]; `None` outside git, [`WtGit::gone`] when its
 /// folder is. `pr_head` is the commit its branch's pull request was merged at, if it has one
@@ -1366,24 +1387,16 @@ pub(crate) fn read_git(
     }
     let repo = kyde_git::Repo::discover(wt).ok()?;
     let files = repo.status().unwrap_or_default();
-    let untracked: Vec<&std::path::Path> = files
-        .iter()
-        .filter(|f| f.status == kyde_git::FileStatus::Untracked)
-        .map(|f| f.path.as_path())
-        .collect();
     let mut g = WtGit {
         changed: files.len(),
         ahead: repo.ahead_count().unwrap_or(0),
         ..WtGit::default()
     };
-    let check_same = !untracked.is_empty() && untracked.len() <= SAME_CHECK_MAX;
-    let mainline = (check_same || g.ahead > 0)
+    let mainline = (!files.is_empty() || g.ahead > 0)
         .then(|| repo.remote_default())
         .flatten();
-    if check_same {
-        g.same = mainline
-            .as_deref()
-            .map_or(0, |m| repo.same_as(m, &untracked));
+    if let Some(m) = mainline.as_deref().filter(|_| !files.is_empty()) {
+        g.same = landed_changes(&repo, m, &files).len();
         g.changed -= g.same;
     }
     let past = pr_head.and_then(|c| repo.commits_past(c));
@@ -1798,9 +1811,10 @@ pub(crate) enum MainSync {
 
 /// Keep a space's own checkout (its default worktree) up to date with the remote mainline:
 /// fetch `origin/<default>` and fast-forward onto it — only when that checkout is ON the
-/// default branch and clean (a feature branch or work in progress is left alone). ff-only:
-/// never a merge commit, never loses work. `None` outside git / without a remote mainline.
-/// Runs git + network: call it off the UI thread.
+/// default branch and has no work of its own (a feature branch or work in progress is left
+/// alone). Changes the mainline already has ([`drop_landed`]) aren't work: they're dropped
+/// so it can catch up. ff-only: never a merge commit, never loses work. `None` outside git /
+/// without a remote mainline. Runs git + network: call it off the UI thread.
 pub(crate) fn sync_main(space: &std::path::Path) -> Option<MainSync> {
     let repo = kyde_git::Repo::discover(space).ok()?;
     let remote = repo.remote_default()?;
@@ -1811,15 +1825,41 @@ pub(crate) fn sync_main(space: &std::path::Path) -> Option<MainSync> {
             current.unwrap_or_else(|| "a detached HEAD".into()),
         ));
     }
-    if !repo.status().is_ok_and(|f| f.is_empty()) {
+    let Ok(files) = repo.status() else {
+        return Some(MainSync::Failed("uncommitted changes".into()));
+    };
+    if let Err(e) = repo.fetch_remote_branch(&remote) {
+        return Some(MainSync::Failed(git_reason(&e.to_string()).to_string()));
+    }
+    // Judged against the mainline just fetched.
+    if !files.is_empty() && !drop_landed(&repo, &remote, &files) {
         return Some(MainSync::Failed("uncommitted changes".into()));
     }
-    let res = repo
-        .fetch_remote_branch(&remote)
-        .and_then(|()| repo.fast_forward(&remote));
-    Some(match res {
+    Some(match repo.fast_forward(&remote) {
         Ok(()) => MainSync::Synced(remote),
         Err(e) => MainSync::Failed(git_reason(&e.to_string()).to_string()),
+    })
+}
+
+/// Drop every change in `files` — but only when each holds nothing `mainline` lacks
+/// ([`landed_changes`]) and HEAD has no commit of its own: a checkout left behind holding
+/// changes that have landed since. Loses nothing (every dropped version is in the
+/// mainline's history) and leaves it clean to fast-forward. `false` when it isn't so.
+fn drop_landed(repo: &kyde_git::Repo, mainline: &str, files: &[kyde_git::ChangedFile]) -> bool {
+    use kyde_git::FileStatus::{Added, Deleted, Modified, Untracked};
+    if repo.commits_past(mainline) != Some(0)
+        || landed_changes(repo, mainline, files).len() != files.len()
+    {
+        return false;
+    }
+    files.iter().all(|f| match f.status {
+        Modified | Deleted => repo.discard(&f.path).is_ok(),
+        Untracked => repo.delete_file(&f.path).is_ok(),
+        Added => repo
+            .unstage(&f.path)
+            .and_then(|()| repo.delete_file(&f.path))
+            .is_ok(),
+        _ => false,
     })
 }
 
@@ -3489,6 +3529,57 @@ mod tests {
         assert_eq!(ago_text(2 * 3600), "2 hours ago");
         assert_eq!(ago_text(90_000), "yesterday");
         assert_eq!(ago_text(9 * 86_400), "last week");
+    }
+
+    /// A project's checkout left behind its mainline, holding a change that has landed there
+    /// since, catches up: the stale copy is dropped (main has it) and it fast-forwards. Work
+    /// of its own keeps it where it is, untouched.
+    #[test]
+    fn sync_main_drops_changes_main_already_has() {
+        let base = std::env::temp_dir().join(format!("kyde-sync-main-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (up, local) = (base.join("up"), base.join("local"));
+        std::fs::create_dir_all(&up).unwrap();
+        let git = |dir: &std::path::Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .current_dir(dir)
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_INDEX_FILE")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}");
+        };
+        let commit = |file: &str, text: &str| {
+            std::fs::write(up.join(file), text).unwrap();
+            git(&up, &["add", "-A"]);
+            git(&up, &["commit", "-qm", file]);
+        };
+        git(&up, &["init", "-q", "-b", "main"]);
+        commit("a.txt", "old\n");
+        commit("b.txt", "old\n");
+        git(&base, &["clone", "-q", "up", "local"]);
+        // Main lands a change, then moves on past it; the checkout has the landed copy.
+        commit("a.txt", "landed\n");
+        commit("a.txt", "landed\nand more\n");
+        std::fs::write(local.join("a.txt"), "landed\n").unwrap();
+        assert_eq!(
+            sync_main(&local),
+            Some(MainSync::Synced("origin/main".into()))
+        );
+        let read = |f: &str| std::fs::read_to_string(local.join(f)).unwrap();
+        assert_eq!(read("a.txt"), "landed\nand more\n");
+        // An edit of its own stays, and so does the checkout.
+        commit("b.txt", "new on main\n");
+        std::fs::write(local.join("b.txt"), "mine\n").unwrap();
+        assert_eq!(
+            sync_main(&local),
+            Some(MainSync::Failed("uncommitted changes".into()))
+        );
+        assert_eq!(read("b.txt"), "mine\n");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
