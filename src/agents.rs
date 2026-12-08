@@ -657,6 +657,22 @@ pub(crate) struct Signals {
     pub background: bool,
 }
 
+impl Signals {
+    /// Whether what the tab prints now is its agent's own screen and not work: by its own
+    /// report it's between turns (or gone), no background agent is at work, and nothing was
+    /// typed since. Claude Code prints while idle — "Checking for updates…", a hint to
+    /// `/clear`, a full repaint when its tab is resized — which says nothing about its task.
+    /// A tab with no report has only its output to go by: never at rest.
+    pub(crate) fn at_rest(&self) -> bool {
+        !self.background
+            && matches!(
+                &self.hook,
+                Some((Hook::Ready | Hook::Done | Hook::Ended, at))
+                    if self.last_input.is_none_or(|typed| typed <= *at)
+            )
+    }
+}
+
 impl AgentState {
     /// A tab's state: the agent's own report (hook) when there is one — sanity-checked
     /// against its output, since an interrupt reports nothing — else the output clock. A

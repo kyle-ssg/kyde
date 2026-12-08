@@ -31,6 +31,9 @@ const SWEEP_EVERY_TICKS: u32 = 60;
 const MAX_AI_CHECKS: usize = 3;
 /// How often each space's merged PRs are re-fetched.
 const MERGED_EVERY: Duration = Duration::from_mins(10);
+/// …and how often for a space with a worktree that could be merged any minute
+/// (`Kyde::agents_merged_every`): its row shouldn't wait ten minutes for its mark.
+const MERGED_SOON: Duration = Duration::from_mins(2);
 #[cfg(feature = "terminal")]
 const GIT_EVERY_TICKS: u32 = 5;
 /// How often running agent hosts are checked for ones to adopt (started by the CLI).
@@ -687,9 +690,28 @@ impl Kyde {
             && self.agents.git.get(wt).is_some_and(|g| g.in_pr)
     }
 
+    /// How long `space`'s merged pull requests stay fresh: [`MERGED_SOON`] while one of its
+    /// worktrees has everything pushed and no merged pull request known yet — that's the one
+    /// a merge is about to mark — else [`MERGED_EVERY`].
+    pub(crate) fn agents_merged_every(&self, space: &kyde_config::agents::Space) -> Duration {
+        let waits = |wt: &PathBuf| {
+            self.agents_pr_head(wt).is_none()
+                && self
+                    .agents
+                    .git
+                    .get(wt)
+                    .is_some_and(|g| g.settled() && !g.landed && !g.gone)
+        };
+        if space.worktrees.iter().any(waits) {
+            MERGED_SOON
+        } else {
+            MERGED_EVERY
+        }
+    }
+
     /// Re-read each git project's merged pull requests in the background — one `gh` call
-    /// each, at most every [`MERGED_EVERY`] (a failed one waits as long) — and which of its
-    /// worktrees have nothing past theirs. The rows' merged mark, the Clean Up window and
+    /// each, at most every [`Self::agents_merged_every`] (a failed one waits as long) — and
+    /// which of its worktrees have nothing past theirs. The rows' merged mark, the Clean Up window and
     /// the cleanup's "pull request is merged" rule all read the result.
     fn agents_refresh_merged(&mut self, cx: &mut Context<Self>) {
         // No `gh` from a test run: tests hand `agents_apply_merged` what it would find.
@@ -707,7 +729,7 @@ impl Kyde {
                 self.agents
                     .merged
                     .get(&s.path)
-                    .is_none_or(|(at, _)| at.elapsed() >= MERGED_EVERY)
+                    .is_none_or(|(at, _)| at.elapsed() >= self.agents_merged_every(s))
             })
             .map(|s| {
                 let rows = s
@@ -3344,8 +3366,9 @@ impl Kyde {
     }
 
     /// A tab printed something: it's working, no longer finished, and — if you weren't
-    /// looking — unseen. Repaints only when its dot or ✓ changes (agents stream output many
-    /// times a second).
+    /// looking — unseen. Not when its agent is between turns (`agents::Signals::at_rest`):
+    /// that's its screen redrawing, which restarts no clock and unmarks nothing. Repaints
+    /// only when its dot or ✓ changes (agents stream output many times a second).
     pub(crate) fn agents_on_output(
         &mut self,
         wt: &Path,
@@ -3361,6 +3384,9 @@ impl Kyde {
         };
         let on_screen = visible.is_some_and(|(w, vi)| w == wt && vi == i);
         let tab = &mut g.tabs[i];
+        if tab_signals(tab, cx).at_rest() {
+            return;
+        }
         let now = Instant::now();
         tab.last_output = Some(now);
         tab.last_active = now;

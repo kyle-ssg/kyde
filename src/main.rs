@@ -8885,6 +8885,55 @@ mod gpui_smoke_tests {
             .unwrap();
     }
 
+    /// An agent between turns still prints — Claude Code checking for updates, hinting at
+    /// `/clear`, repainting after a resize. That isn't work: the tab stays finished and seen,
+    /// and its quiet spell runs on. Printing while it reports working counts as before.
+    #[cfg(feature = "terminal")]
+    #[gpui::test]
+    fn agents_output_at_rest_keeps_a_tab_finished(cx: &mut TestAppContext) {
+        let (handle, dir) = boot(cx);
+        handle
+            .update(cx, |k, _w, cx| {
+                k.agents.cfg.command = "true".into(); // never launch a real agent in tests
+                k.switch_mode(Mode::Agents, cx);
+                k.agents_add_space(dir.clone(), cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        handle
+            .update(cx, |k, _w, cx| {
+                // A second tab takes the screen: the agent's is off it.
+                k.agents_new_tab(dir.clone(), false, None, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        handle
+            .update(cx, |k, _w, cx| {
+                let hour_ago = std::time::Instant::now()
+                    .checked_sub(std::time::Duration::from_hours(1))
+                    .unwrap();
+                let t = &mut k.agents.tabs.get_mut(&dir).unwrap().tabs[0];
+                assert!(t.agent);
+                t.hook = Some((agents::Hook::Done, hour_ago));
+                t.prompted = true;
+                t.unseen = false;
+                t.last_output = Some(hour_ago);
+                t.verdict = Some("done".into());
+                let view = t.view.clone();
+                k.agents_on_output(&dir, &view, cx);
+                let t = &mut k.agents.tabs.get_mut(&dir).unwrap().tabs[0];
+                assert!(t.verdict.is_some(), "still finished");
+                assert!(!t.unseen, "nothing new to look at");
+                assert_eq!(t.last_output, Some(hour_ago), "its quiet spell runs on");
+                // Back at work, what it prints is news again.
+                t.hook = Some((agents::Hook::Working, std::time::Instant::now()));
+                k.agents_on_output(&dir, &view, cx);
+                let t = &k.agents.tabs[&dir].tabs[0];
+                assert!(t.verdict.is_none() && t.unseen);
+            })
+            .unwrap();
+    }
+
     /// An agent tab's ⌘F finds in just that tab: stepping past its matches (none here) stays
     /// put. ⌘⇧F widens it to every worktree's tabs: the step then shows the worktree whose tab
     /// has one, its find carried over with the keyboard in its box — and with no other tab to
@@ -9444,6 +9493,33 @@ mod gpui_smoke_tests {
             .unwrap();
         cx.run_until_parked();
         assert!(!wt.exists(), "safe to close: removed without asking");
+    }
+
+    /// A project's merged pull requests are re-read sooner while one of its worktrees has
+    /// everything pushed and no merged pull request yet — the row a merge is about to mark —
+    /// and at the usual pace again once it has its mark.
+    #[cfg(feature = "terminal")]
+    #[gpui::test]
+    fn agents_merged_is_reread_sooner_for_a_worktree_awaiting_its_merge(cx: &mut TestAppContext) {
+        let (handle, dir) = boot(cx);
+        let wt = dir.with_extension("task");
+        handle
+            .update(cx, |k, _w, cx| {
+                k.switch_mode(Mode::Agents, cx);
+                k.agents_add_space(dir.clone(), cx);
+                let every = |k: &Kyde| k.agents_merged_every(&k.agents.cfg.spaces[0]);
+                let usual = every(k);
+                k.agents.cfg.spaces[0].worktrees.push(wt.clone());
+                k.agents.branches.insert(wt.clone(), "task".into());
+                k.agents.git.insert(wt.clone(), agents::WtGit::default());
+                assert!(every(k) < usual, "pushed, not merged yet: asked sooner");
+                let heads = [("task".to_string(), "abc123".to_string())].into();
+                k.agents
+                    .merged
+                    .insert(dir.clone(), (std::time::Instant::now(), heads));
+                assert_eq!(every(k), usual, "merged: nothing left to wait for");
+            })
+            .unwrap();
     }
 
     /// Once its PR is merged, a worktree whose agent sits at its prompt is finished — without
