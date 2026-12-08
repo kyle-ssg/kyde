@@ -45,6 +45,15 @@ See [RELEASING.md](RELEASING.md) for how releases are cut.
 * use the system command shell when opening the embedded terminal on Windows
 * **linux:** the AppImage starts on glibc 2.35 and newer (Ubuntu 22.04, Debian 12, Linux Mint 21), not only on 2.39+
 
+## [2.25.2](https://github.com/kyle-ssg/kyde/compare/kyde-v2.25.1...kyde-v2.25.2) (2026-12-08)
+
+
+### Bug Fixes
+
+* **agents:** mark a project's own checkout once its PR is merged ([#291](https://github.com/kyle-ssg/kyde/issues/291)) ([a6e13c3](https://github.com/kyle-ssg/kyde/commit/a6e13c399c30f8d1a85caac0b84e3d136c92751a))
+* **agents:** the context panel finds a task whose first prompt carries a screenshot ([#292](https://github.com/kyle-ssg/kyde/issues/292)) ([2aff563](https://github.com/kyle-ssg/kyde/commit/2aff563ad78d2ddf656e0954248995cf83e3da86))
+* **agents:** the context panel heads the worktree's branch BRANCH ([#293](https://github.com/kyle-ssg/kyde/issues/293)) ([a31f461](https://github.com/kyle-ssg/kyde/commit/a31f46149e6fe27fd797ce963a70dc3ae3a2d2ad))
+
 ## [2.25.1](https://github.com/kyle-ssg/kyde/compare/kyde-v2.25.0...kyde-v2.25.1) (2026-12-07)
 
 
