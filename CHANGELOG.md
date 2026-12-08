@@ -45,6 +45,14 @@ See [RELEASING.md](RELEASING.md) for how releases are cut.
 * use the system command shell when opening the embedded terminal on Windows
 * **linux:** the AppImage starts on glibc 2.35 and newer (Ubuntu 22.04, Debian 12, Linux Mint 21), not only on 2.39+
 
+## [2.25.5](https://github.com/kyle-ssg/kyde/compare/kyde-v2.25.4...kyde-v2.25.5) (2026-12-08)
+
+
+### Bug Fixes
+
+* **agents:** an idle agent's own output doesn't un-finish its tab, and a merge is marked sooner ([#302](https://github.com/kyle-ssg/kyde/issues/302)) ([17f8c37](https://github.com/kyle-ssg/kyde/commit/17f8c37a89f23d308141037a429188c47a1675c5))
+* **agents:** the AI check knows a background task woke the agent after its answer ([#303](https://github.com/kyle-ssg/kyde/issues/303)) ([299436d](https://github.com/kyle-ssg/kyde/commit/299436df5de1858654a537a49747ddcaf3ab24d3))
+
 ## [2.25.4](https://github.com/kyle-ssg/kyde/compare/kyde-v2.25.3...kyde-v2.25.4) (2026-12-08)
 
 
