@@ -1461,6 +1461,13 @@ struct AgentsView {
     git_refreshing: bool,
     /// The sidebar's list: Code (spaces) / Issues / Pull Requests / CI.
     side_tab: SideTab,
+    /// Where each project's open PRs stand for you (`pr_activity`) — what the bulk button
+    /// decides on, whatever the list is filtered to.
+    #[cfg_attr(not(feature = "terminal"), allow(dead_code))]
+    pr_activity: std::collections::HashMap<PathBuf, Vec<kyde_git::github::PrActivity>>,
+    /// When each project's was last asked for (it's throttled).
+    #[cfg(feature = "terminal")]
+    pr_activity_at: std::collections::HashMap<PathBuf, std::time::Instant>,
     /// Assigned issues / open PRs per project.
     issues: std::collections::HashMap<PathBuf, GhList<kyde_git::github::Issue>>,
     /// Whose issues / which PRs those tabs list, and the search narrowing both.
@@ -1592,6 +1599,12 @@ struct AgentsView {
     /// The Clean Up window's ticked stopped background agents, by id.
     #[cfg(feature = "terminal")]
     cleanup_subs: std::collections::HashSet<String>,
+    /// The bulk pull-request window's list, as it stood when the window opened.
+    #[cfg(feature = "terminal")]
+    bulk: BulkTargets,
+    /// Its rows unticked: (Action comments rather than Review, project, PR number).
+    #[cfg(feature = "terminal")]
+    bulk_skip: std::collections::HashSet<(bool, PathBuf, u64)>,
     /// A main sync is in flight / when the last one finished (throttle).
     main_syncing: bool,
     main_synced_at: Option<std::time::Instant>,
@@ -1834,6 +1847,20 @@ struct GhThread {
     hunk: Vec<kyde_git::github::DiffRow>,
     /// `(author, at, rendered body, its markdown)`.
     comments: Vec<(String, String, Entity<mdview::MarkdownView>, String)>,
+}
+
+/// One pull request for the bulk button, with its project.
+#[cfg(feature = "terminal")]
+type PrJob = (PathBuf, kyde_git::github::PrActivity);
+
+/// The pull requests the Pull Requests tab's bulk button acts on (`agents_bulk_targets`).
+#[cfg(feature = "terminal")]
+#[derive(Default, Clone)]
+struct BulkTargets {
+    /// Other people's, your review asked for, with code no agent has reviewed yet.
+    review: Vec<PrJob>,
+    /// Your own, with review comments newer than the ones last actioned.
+    comments: Vec<PrJob>,
 }
 
 /// Review feedback on a PR waiting for the agent in its worktree, and where handing it over
@@ -2099,6 +2126,9 @@ impl AgentsView {
             git: std::collections::HashMap::new(),
             git_refreshing: false,
             side_tab: SideTab::Code,
+            pr_activity: std::collections::HashMap::new(),
+            #[cfg(feature = "terminal")]
+            pr_activity_at: std::collections::HashMap::new(),
             issues: std::collections::HashMap::new(),
             issue_filter: kyde_git::github::IssueFilter::default(),
             pr_filter: kyde_git::github::PrFilter::default(),
@@ -2171,6 +2201,10 @@ impl AgentsView {
             cleanup_tabs: std::collections::HashSet::new(),
             #[cfg(feature = "terminal")]
             cleanup_subs: std::collections::HashSet::new(),
+            #[cfg(feature = "terminal")]
+            bulk: BulkTargets::default(),
+            #[cfg(feature = "terminal")]
+            bulk_skip: std::collections::HashSet::new(),
             main_syncing: false,
             main_synced_at: None,
             sidebar_w: 330.0,
@@ -2853,6 +2887,7 @@ struct Kyde {
     cleanup_win: Option<gpui::WindowHandle<ModalWindow>>,
     /// Agents view: the "Close tab?" confirmation window.
     close_tabs_win: Option<gpui::WindowHandle<ModalWindow>>,
+    bulk_prs_win: Option<gpui::WindowHandle<ModalWindow>>,
     /// "What's New" changelog — a native modal window mirroring GitHub Releases (issue #71).
     changelog_win: Option<gpui::WindowHandle<ModalWindow>>,
     /// Its state: the fetched release list, the selected row, and the markdown pane.
@@ -3020,6 +3055,10 @@ enum ModalKind {
     /// An agent tab's scrollback in an editor (search it, copy from it).
     #[cfg_attr(not(feature = "terminal"), allow(dead_code))]
     Scrollback,
+    /// Agents view, Pull Requests: every PR worth an agent, ticked — one click reviews the
+    /// unreviewed and actions the unresolved comments.
+    #[cfg_attr(not(feature = "terminal"), allow(dead_code))]
+    BulkPrs,
 }
 
 /// Changelog-window state (issue #71): the GitHub release list, which one is showing, and
@@ -3273,6 +3312,7 @@ impl Render for ModalWindow {
             ModalKind::Cleanup => k.render_cleanup_body(kcx),
             ModalKind::CloseTabs => k.render_close_tabs_body(kcx),
             ModalKind::Scrollback => k.render_scrollback_body(kcx),
+            ModalKind::BulkPrs => k.render_bulk_prs_body(kcx),
         });
         // ⌘F over a pane here: the body floats the find bar over its panes (`find_bar`).
         let host = FindHost::Modal(kind);
@@ -3872,6 +3912,7 @@ impl gpui::AssetSource for Assets {
             // Agents view (rail icon, add-space, clean-up-idle-tabs).
             "icons/bot.svg" => include_bytes!("../assets/icons/bot.svg"),
             "icons/eraser.svg" => include_bytes!("../assets/icons/eraser.svg"),
+            "icons/list-checks.svg" => include_bytes!("../assets/icons/list-checks.svg"),
             "icons/pin.svg" => include_bytes!("../assets/icons/pin.svg"),
             "icons/pin-off.svg" => include_bytes!("../assets/icons/pin-off.svg"),
             "icons/info.svg" => include_bytes!("../assets/icons/info.svg"),
@@ -8541,6 +8582,114 @@ mod gpui_smoke_tests {
         handle
             .update(&mut vcx, |k, _w, _cx| {
                 assert!(k.agents.gh_selected == Some((dir.clone(), SideTab::Ci, 2)));
+            })
+            .unwrap();
+    }
+
+    /// The Pull Requests tab's bulk button offers only what has something new for an agent:
+    /// PRs you're asked to review at a head commit no agent has reviewed, and your own with
+    /// review comments newer than the ones last actioned. One window lists them all ticked;
+    /// handing one over takes it off the list until there's more.
+    #[cfg(feature = "terminal")]
+    #[gpui::test]
+    fn agents_prs_bulk_offers_only_whats_new(cx: &mut TestAppContext) {
+        use kyde_git::github::{PrActivity, PullRequest};
+        let (handle, dir) = boot(cx);
+        let pr = |number: u64, mine, asked, oid: &str, unresolved, at: &str| PrActivity {
+            pr: PullRequest {
+                number,
+                title: "t".into(),
+                url: String::new(),
+                author: "a".into(),
+                head: format!("h{number}"),
+                draft: false,
+            },
+            mine,
+            asked,
+            head_oid: oid.into(),
+            unresolved,
+            feedback_at: at.into(),
+        };
+        let acted = |head: &str, at: &str| kyde_config::agents::PrActed {
+            reviewed_head: head.into(),
+            comments_at: at.into(),
+        };
+        handle
+            .update(cx, |k, _w, cx| {
+                k.agents.cfg.setup_done = true;
+                k.agents.cfg.spaces = vec![kyde_config::agents::Space {
+                    path: dir.clone(),
+                    ..Default::default()
+                }];
+                k.switch_mode(Mode::Agents, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let (day1, day2) = ("2026-12-01T10:00:00Z", "2026-12-02T10:00:00Z");
+        handle
+            .update(cx, |k, _w, cx| {
+                // Seeded, so nothing asks GitHub.
+                k.agents
+                    .gh_fetched
+                    .insert(SideTab::Prs, std::time::Instant::now());
+                let key = |n| kyde_config::agents::pr_key(&dir, n);
+                k.agents.cfg.pr_acted.insert(key(3), acted("o3", ""));
+                k.agents.cfg.pr_acted.insert(key(4), acted("o4-old", ""));
+                k.agents.cfg.pr_acted.insert(key(6), acted("", day1));
+                k.agents.pr_activity.insert(
+                    dir.clone(),
+                    vec![
+                        // Other people's: only where you're asked, only new code.
+                        pr(1, false, true, "o1", 0, ""),
+                        pr(2, false, false, "o2", 0, ""),
+                        pr(3, false, true, "o3", 0, ""),
+                        pr(4, false, true, "o4-new", 0, ""),
+                        // Yours: only comments newer than the ones last actioned.
+                        pr(5, true, false, "o5", 2, day2),
+                        pr(6, true, false, "o6", 1, day1),
+                        pr(7, true, false, "o7", 0, ""),
+                    ],
+                );
+                k.agents.side_tab = SideTab::Prs;
+                cx.notify();
+            })
+            .unwrap();
+        let numbers = |v: &[PrJob]| -> Vec<u64> { v.iter().map(|(_, a)| a.pr.number).collect() };
+        let mut vcx = gpui::VisualTestContext::from_window(handle.into(), cx);
+        vcx.run_until_parked();
+        handle
+            .update(&mut vcx, |k, _w, _cx| {
+                let b = k.agents_bulk_targets();
+                assert_eq!((numbers(&b.review), numbers(&b.comments)), (vec![1, 4], vec![5]));
+                assert_eq!(b.count(), 3);
+            })
+            .unwrap();
+        let bulk = vcx
+            .debug_bounds("agents-bulk")
+            .expect("the Pull Requests tab's bulk button");
+        vcx.simulate_click(bulk.center(), gpui::Modifiers::none());
+        vcx.run_until_parked();
+        handle
+            .update(&mut vcx, |k, _w, cx| {
+                assert!(k.bulk_prs_win.is_some(), "it opens a window");
+                let (review, comments) = k.agents_bulk_ticked();
+                assert_eq!((review.len(), comments.len()), (2, 1), "all ticked");
+                // Untick #1's review: the run leaves it out.
+                k.agents.bulk_skip.insert((false, dir.clone(), 1));
+                let (review, _) = k.agents_bulk_ticked();
+                assert_eq!(numbers(&review), vec![4]);
+                // Handed over: gone until there's more.
+                k.agents_mark_acted(&dir, 4, false, cx);
+                k.agents_mark_acted(&dir, 5, true, cx);
+                let b = k.agents_bulk_targets();
+                assert_eq!((numbers(&b.review), numbers(&b.comments)), (vec![1], vec![]));
+                // A new comment on #5 and a new commit on #4: back they come.
+                if let Some(list) = k.agents.pr_activity.get_mut(&dir) {
+                    list[3].head_oid = "o4-newer".into();
+                    list[4].feedback_at = "2026-12-03T10:00:00Z".into();
+                }
+                let b = k.agents_bulk_targets();
+                assert_eq!((numbers(&b.review), numbers(&b.comments)), (vec![1, 4], vec![5]));
             })
             .unwrap();
     }

@@ -274,6 +274,7 @@ impl Kyde {
             scrollback_win: None,
             cleanup_win: None,
             close_tabs_win: None,
+            bulk_prs_win: None,
             settings_win: None,
             settings_section: SettingsSection::Appearance,
             settings_theme: ui::SelectState::new(cx),

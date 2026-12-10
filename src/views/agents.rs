@@ -48,6 +48,13 @@ const SUB_AGE_TICKS: u32 = 15;
 #[cfg(feature = "terminal")]
 const GH_EVERY_TICKS: u32 = 2 * 60;
 const GH_STALE: Duration = Duration::from_mins(1);
+/// How often a project's PRs are re-read for the bulk button (`pr_activity`): a GraphQL
+/// call that costs more of GitHub's hourly budget than the lists do, so less often.
+#[cfg(feature = "terminal")]
+const PR_ACTIVITY_EVERY: Duration = Duration::from_mins(3);
+/// How many PRs each of `pr_activity`'s searches returns at most.
+#[cfg(feature = "terminal")]
+const PR_ACTIVITY_CAP: usize = 30;
 /// How old the lists of a GitHub tab not on show may get before they're fetched again for
 /// its badge (`agents_refresh_gh_badges`): as often as the shown tab's.
 const GH_BADGE_EVERY: Duration = Duration::from_mins(2);
@@ -1264,6 +1271,13 @@ impl Kyde {
                         // Review comments waiting for it have nowhere to go.
                         #[cfg(feature = "terminal")]
                         this.agents.feedback.remove(&path);
+                        // …and nothing was handed over on its PR after all: offer it again.
+                        if let WtSource::Pr(n) = source {
+                            let key = kyde_config::agents::pr_key(&space, n);
+                            if this.agents.cfg.pr_acted.remove(&key).is_some() {
+                                this.agents_save(cx);
+                            }
+                        }
                         if this.agents.selected.as_ref() == Some(&path) {
                             this.agents.selected = Some(space.clone());
                         }
@@ -1594,6 +1608,9 @@ impl Kyde {
                 .detach();
             }
             SideTab::Prs => {
+                // What the bulk button decides on, whatever the list is filtered to.
+                #[cfg(feature = "terminal")]
+                self.agents_fetch_pr_activity(space.clone(), cx);
                 let (filter, query) = (self.agents.pr_filter, self.agents_gh_query(cx));
                 let shown = matches!(self.agents.prs.get(&space), Some(GhList::Ready(_)));
                 if !(quiet && shown) {
@@ -1705,7 +1722,13 @@ impl Kyde {
         pr: kyde_git::github::PullRequest,
         cx: &mut Context<Self>,
     ) {
-        match self.agents_review_state(&space, &pr) {
+        let state = self.agents_review_state(&space, &pr);
+        // A review starting (or starting over) covers the code as it stands now.
+        #[cfg(feature = "terminal")]
+        if !matches!(state, ReviewState::InProgress(_)) {
+            self.agents_mark_acted(&space, pr.number, false, cx);
+        }
+        match state {
             // An agent is on it: just go there.
             ReviewState::InProgress(wt) => {
                 self.agents.side_tab = SideTab::Code;
@@ -4229,7 +4252,8 @@ impl Kyde {
     fn agents_action_unresolved(&mut self, cx: &mut Context<Self>) {
         let items = self.agents.gh_unresolved.clone();
         if let Some((space, pr)) = self.agents_selected_pr() {
-            self.agents_action_feedback(space, pr, items, cx);
+            self.agents_mark_acted(&space, pr.number, true, cx);
+            self.agents_action_feedback(space, pr, items, true, cx);
         }
     }
 
@@ -4269,19 +4293,21 @@ impl Kyde {
             },
         };
         if let (Some(item), Some((space, pr))) = (item, self.agents_selected_pr()) {
-            self.agents_action_feedback(space, pr, vec![item], cx);
+            self.agents_action_feedback(space, pr, vec![item], true, cx);
         }
     }
 
     /// Hand `items` on `pr` to the agent in its worktree — one per PR (`pr-<n>`, or the one on
     /// its branch), so every hand-off on it goes to the same place. They wait while that
     /// worktree is set up or its agent is busy, and go to it once it finishes its turn; with
-    /// no agent alive there, a fresh one starts on them.
+    /// no agent alive there, a fresh one starts on them. `clicked`: for this one PR (show its
+    /// agent), not one of a bulk hand-off.
     fn agents_action_feedback(
         &mut self,
         space: PathBuf,
         pr: kyde_git::github::PullRequest,
         items: Vec<crate::agents::Feedback>,
+        clicked: bool,
         cx: &mut Context<Self>,
     ) {
         if items.is_empty() {
@@ -4308,7 +4334,417 @@ impl Kyde {
                 fb.items.push(f);
             }
         }
-        self.agents_flush_feedback(&wt, true, cx);
+        self.agents_flush_feedback(&wt, clicked, cx);
+    }
+
+    /// What the Pull Requests tab's bulk button acts on, across the projects on show, each
+    /// only while there's something new for an agent: other people's PRs your review is
+    /// asked for (or assigned to you) whose head commit no agent has reviewed — nor is
+    /// reviewing now — and your own whose unresolved threads have comments newer than the
+    /// ones last actioned (and none still queued for their agent).
+    #[cfg(feature = "terminal")]
+    pub(crate) fn agents_bulk_targets(&self) -> BulkTargets {
+        let mut out = BulkTargets::default();
+        for space in &self.agents.cfg.spaces {
+            let space = &space.path;
+            if !self.agents.git_spaces.contains(space) || !self.agents_in_scope(space) {
+                continue;
+            }
+            let Some(list) = self.agents.pr_activity.get(space) else {
+                continue;
+            };
+            for a in list {
+                let folder = format!("pr-{}", a.pr.number);
+                let creating = self
+                    .agents
+                    .creating
+                    .iter()
+                    .any(|c| c.space == *space && c.name == folder);
+                if creating {
+                    continue;
+                }
+                let key = kyde_config::agents::pr_key(space, a.pr.number);
+                let acted = self.agents.cfg.pr_acted.get(&key);
+                let job = || (space.clone(), a.clone());
+                if !a.mine && a.asked {
+                    let reviewed = acted.is_some_and(|p| p.reviewed_head == a.head_oid);
+                    let busy = matches!(
+                        self.agents_review_state(space, &a.pr),
+                        ReviewState::InProgress(_)
+                    );
+                    if !reviewed && !busy {
+                        out.review.push(job());
+                    }
+                }
+                if a.mine && a.unresolved > 0 {
+                    // ISO 8601 stamps in one zone order as text; never actioned = "".
+                    let seen = acted.map_or("", |p| p.comments_at.as_str());
+                    let wt = self.agents_pr_worktree(space, &a.pr).unwrap_or_else(|| {
+                        kyde_config::agents::worktree_path(space, &folder)
+                    });
+                    let queued = self.agents.feedback.contains_key(&wt);
+                    if a.feedback_at.as_str() > seen && !queued {
+                        out.comments.push(job());
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Note that an agent was handed PR `n`'s code as it stands (`comments`: its review
+    /// comments as they stand), so the bulk button leaves it be until there's more.
+    #[cfg(feature = "terminal")]
+    pub(crate) fn agents_mark_acted(
+        &mut self,
+        space: &Path,
+        n: u64,
+        comments: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(a) = self
+            .agents
+            .pr_activity
+            .get(space)
+            .and_then(|l| l.iter().find(|a| a.pr.number == n))
+        else {
+            return;
+        };
+        let stamp = if comments {
+            a.feedback_at.clone()
+        } else {
+            a.head_oid.clone()
+        };
+        self.agents_note_acted(space, n, comments, stamp, cx);
+    }
+
+    /// Record `stamp` as what was last handed over on PR `n`: its head commit, or (`comments`)
+    /// its newest review comment.
+    #[cfg(feature = "terminal")]
+    fn agents_note_acted(
+        &mut self,
+        space: &Path,
+        n: u64,
+        comments: bool,
+        stamp: String,
+        cx: &mut Context<Self>,
+    ) {
+        if stamp.is_empty() {
+            return;
+        }
+        let key = kyde_config::agents::pr_key(space, n);
+        let acted = self.agents.cfg.pr_acted.entry(key).or_default();
+        let field = if comments {
+            &mut acted.comments_at
+        } else {
+            &mut acted.reviewed_head
+        };
+        if *field != stamp {
+            *field = stamp;
+            self.agents_save(cx);
+        }
+    }
+
+    /// (Re)read where `space`'s open PRs stand for you, in the background — at most every
+    /// `PR_ACTIVITY_EVERY` (the Refresh button aside), however often the list itself
+    /// reloads. A failed read keeps what was there.
+    fn agents_fetch_pr_activity(&mut self, space: PathBuf, cx: &mut Context<Self>) {
+        let fresh = self
+            .agents
+            .pr_activity_at
+            .get(&space)
+            .is_some_and(|at| at.elapsed() < PR_ACTIVITY_EVERY);
+        if fresh {
+            return;
+        }
+        self.agents
+            .pr_activity_at
+            .insert(space.clone(), Instant::now());
+        cx.spawn(async move |this, cx| {
+            let dir = space.clone();
+            let r = cx
+                .background_executor()
+                .spawn(async move { kyde_git::github::pr_activity(&dir) })
+                .await;
+            if let Ok(list) = r {
+                this.update(cx, |this, cx| this.agents_set_pr_activity(space, list, cx))
+                    .ok();
+            }
+        })
+        .detach();
+    }
+
+    /// `space`'s open PRs as they stand for you are in: keep them, and forget what was acted
+    /// on for the ones no longer among them — closed, or your review no longer asked for, so
+    /// a fresh request offers it again (only when the whole list came back: each search is
+    /// capped).
+    fn agents_set_pr_activity(
+        &mut self,
+        space: PathBuf,
+        list: Vec<kyde_git::github::PrActivity>,
+        cx: &mut Context<Self>,
+    ) {
+        if list.len() < PR_ACTIVITY_CAP {
+            let open: std::collections::HashSet<String> = list
+                .iter()
+                .map(|a| kyde_config::agents::pr_key(&space, a.pr.number))
+                .collect();
+            let prefix = kyde_config::agents::pr_key(&space, 0);
+            let prefix = prefix.trim_end_matches('0');
+            let before = self.agents.cfg.pr_acted.len();
+            self.agents
+                .cfg
+                .pr_acted
+                .retain(|k, _| !k.starts_with(prefix) || open.contains(k));
+            if self.agents.cfg.pr_acted.len() != before {
+                self.agents_save(cx);
+            }
+        }
+        self.agents.pr_activity.insert(space, list);
+        cx.notify();
+    }
+
+    /// The bulk button: a window listing every PR worth an agent, all ticked — the list as
+    /// it stands now, so it holds still while you untick.
+    #[cfg(feature = "terminal")]
+    fn agents_bulk_open(&mut self, cx: &mut Context<Self>) {
+        self.agents.bulk = self.agents_bulk_targets();
+        self.agents.bulk_skip.clear();
+        let rows = self.agents.bulk.review.len() + self.agents.bulk.comments.len();
+        #[allow(clippy::cast_precision_loss)]
+        let h = (230.0 + rows as f32 * 46.0).min(560.0);
+        self.open_modal_window(ModalKind::BulkPrs, "Pull Requests", 560.0, h, cx);
+    }
+
+    /// The bulk window's ticked rows: (to review, to action comments on).
+    #[cfg(feature = "terminal")]
+    pub(crate) fn agents_bulk_ticked(&self) -> (Vec<PrJob>, Vec<PrJob>) {
+        let pick = |list: &[PrJob], comments: bool| {
+            list.iter()
+                .filter(|(s, a)| {
+                    !self
+                        .agents
+                        .bulk_skip
+                        .contains(&(comments, s.clone(), a.pr.number))
+                })
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        (
+            pick(&self.agents.bulk.review, false),
+            pick(&self.agents.bulk.comments, true),
+        )
+    }
+
+    /// The bulk window's button (or Enter): start a review on each ticked unreviewed PR, and
+    /// hand each ticked PR's unresolved review threads to the agent in its worktree.
+    #[cfg(feature = "terminal")]
+    pub(crate) fn agents_bulk_confirmed(&mut self, cx: &mut Context<Self>) {
+        let (review, comments) = self.agents_bulk_ticked();
+        if review.is_empty() && comments.is_empty() {
+            return;
+        }
+        self.agents.bulk = BulkTargets::default();
+        self.agents.bulk_skip.clear();
+        self.close_modal_window(ModalKind::BulkPrs, cx);
+        for (space, a) in review {
+            self.agents_start_review(space, a.pr, cx);
+        }
+        self.agents_bulk_action_comments(comments, cx);
+    }
+
+    /// Action comments on each of `prs`: read its review threads (the list only counts them)
+    /// off the UI thread, then hand the unresolved ones to the agent in its worktree.
+    #[cfg(feature = "terminal")]
+    fn agents_bulk_action_comments(&mut self, prs: Vec<PrJob>, cx: &mut Context<Self>) {
+        let count = prs.len();
+        if count == 0 {
+            return;
+        }
+        self.agents.note = Some(format!(
+            "Handing the review comments on {count} pull request{} to their agents…",
+            if count == 1 { "" } else { "s" }
+        ));
+        cx.notify();
+        for (space, a) in prs {
+            let (pr, stamp) = (a.pr, a.feedback_at);
+            cx.spawn(async move |this, cx| {
+                let (dir, n) = (space.clone(), pr.number);
+                let r = cx
+                    .background_executor()
+                    .spawn(async move { kyde_git::github::reviews(&dir, n) })
+                    .await;
+                this.update(cx, |this, cx| match r {
+                    Ok((_, threads)) => {
+                        // Handed over as the window listed it: a comment that landed
+                        // meanwhile still counts as new.
+                        this.agents_note_acted(&space, n, true, stamp, cx);
+                        let items = unresolved_feedback(&threads);
+                        this.agents_action_feedback(space, pr, items, false, cx);
+                    }
+                    Err(e) => {
+                        this.agents.note = Some(format!(
+                            "Couldn't read #{n}'s review comments: {}",
+                            crate::agents::git_reason(&e.to_string())
+                        ));
+                        cx.notify();
+                    }
+                })
+                .ok();
+            })
+            .detach();
+        }
+    }
+
+    /// Body of the bulk pull-request window: the PRs to review, then the ones with comments
+    /// to action, each ticked; one button does every ticked one.
+    #[cfg(feature = "terminal")]
+    pub(crate) fn render_bulk_prs_body(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let t = theme::get();
+        let fs = t.ui_font_size;
+        let plural = |k: usize| if k == 1 { "" } else { "s" };
+        let section = |label: &'static str| {
+            div()
+                .pt_2()
+                .px_2()
+                .text_color(t.secondary_text)
+                .child(label)
+                .into_any_element()
+        };
+        let mut rows: Vec<gpui::AnyElement> = Vec::new();
+        for (comments, list) in [
+            (false, &self.agents.bulk.review),
+            (true, &self.agents.bulk.comments),
+        ] {
+            if list.is_empty() {
+                continue;
+            }
+            let heading = if comments {
+                "Action comments — your pull requests"
+            } else {
+                "Review — other people's pull requests"
+            };
+            rows.push(section(heading));
+            for (space, a) in list {
+                let pr = &a.pr;
+                let key = (comments, space.clone(), pr.number);
+                // Done for it before: say what's new since.
+                let acted = self
+                    .agents
+                    .cfg
+                    .pr_acted
+                    .get(&kyde_config::agents::pr_key(space, pr.number));
+                let line = if comments {
+                    let mut line = format!(
+                        "{} unresolved review thread{}",
+                        a.unresolved,
+                        plural(a.unresolved)
+                    );
+                    if acted.is_some_and(|p| !p.comments_at.is_empty()) {
+                        line.push_str(" · new comments since you last actioned it");
+                    }
+                    line
+                } else {
+                    let mut line = format!("{} · {}", pr.author, pr.head);
+                    if pr.draft {
+                        line.push_str(" · draft");
+                    }
+                    if acted.is_some_and(|p| !p.reviewed_head.is_empty()) {
+                        line.push_str(" · new commits since its last review");
+                    }
+                    line
+                };
+                let id = format!(
+                    "bulk-{}-{}-{}",
+                    if comments { "comments" } else { "review" },
+                    space.display(),
+                    pr.number
+                );
+                rows.push(
+                    cleanup_row(
+                        id.into(),
+                        !self.agents.bulk_skip.contains(&key),
+                        format!("#{} {}", pr.number, pr.title),
+                        leaf_name(space),
+                        line,
+                        false,
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _e, _w, cx| {
+                            if !this.agents.bulk_skip.remove(&key) {
+                                this.agents.bulk_skip.insert(key.clone());
+                            }
+                            cx.notify();
+                        }),
+                    )
+                    .into_any_element(),
+                );
+            }
+        }
+        let (review, comments) = self.agents_bulk_ticked();
+        let mut parts = Vec::new();
+        if !review.is_empty() {
+            parts.push(format!("Review {}", review.len()));
+        }
+        if !comments.is_empty() {
+            let verb = if parts.is_empty() { "Action" } else { "action" };
+            parts.push(format!("{verb} comments on {}", comments.len()));
+        }
+        let cancel = btn_secondary("bulk-cancel", "Cancel").on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _e, _w, cx| {
+                this.agents.bulk = BulkTargets::default();
+                this.agents.bulk_skip.clear();
+                this.close_modal_window(ModalKind::BulkPrs, cx);
+            }),
+        );
+        let go = if parts.is_empty() {
+            btn_primary_state("bulk-go", "Start agents", true)
+        } else {
+            btn_primary("bulk-go", parts.join(", ")).on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _e, _w, cx| this.agents_bulk_confirmed(cx)),
+            )
+        };
+        let picked = review.len() + comments.len();
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .p_4()
+            .gap_2()
+            .font_family(theme::font::ui_family())
+            .text_size(px(fs))
+            .text_color(t.text)
+            .child(div().text_color(t.line_number).child(format!(
+                "Each ticked pull request gets an agent in its own pr-<n> worktree: a review for \
+                 the ones you're asked to review, and the unresolved review threads on your own. \
+                 Once handed over, a pull request comes back here only when there's something \
+                 new — new commits to review, new comments to act on. {picked} ticked agent \
+                 job{}.",
+                plural(picked)
+            )))
+            .child(
+                div()
+                    .id("bulk-list")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .when(rows.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .text_color(t.line_number)
+                                .child("Nothing to review or act on."),
+                        )
+                    })
+                    .children(rows),
+            )
+            .child(ui::modal_footer().child(cancel).child(go))
+            .into_any_element()
     }
 
     /// Hand worktree `wt`'s queued feedback over if its agent can take it now: one that's
@@ -5940,6 +6376,27 @@ impl Kyde {
                 .tooltip(ui::tip(tip))
                 .child(svg().path(path).size(px(14.0)).text_color(t.line_number))
         };
+        // Agents only ⇄ the full IDE.
+        let only_toggle = |cx: &mut Context<Self>| {
+            let only = self.agents.cfg.agents_only;
+            icon(
+                "agents-only",
+                if only {
+                    "icons/minimize-2.svg"
+                } else {
+                    "icons/maximize-2.svg"
+                },
+                if only {
+                    "Show the full IDE".into()
+                } else {
+                    "Agents only — hide the rest of the IDE".into()
+                },
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _e, _w, cx| this.agents_set_only(!only, cx)),
+            )
+        };
         // Expand all / Collapse all in one toggle (shared by every tab's tree).
         let any_open = self.agents.cfg.spaces.iter().any(|s| !s.collapsed)
             || self.agents.cfg.groups.iter().any(|g| !g.collapsed);
@@ -5961,6 +6418,11 @@ impl Kyde {
             cx.listener(move |this, _e, _w, cx| this.agents_set_all_collapsed(any_open, cx)),
         )
         .into_any_element();
+        // An Agents-only window over glass has no title row: the strip beside the traffic
+        // lights is the sidebar's own, and the toggle goes up there.
+        let toggle_up = self.agents_only() && chrome::glass_on(cx);
+        #[cfg_attr(not(feature = "terminal"), allow(unused_mut))]
+        let mut bulk_w = 0.0;
         let tools: Vec<gpui::AnyElement> = if tab == SideTab::Code {
             vec![
                 fold_all,
@@ -5976,8 +6438,58 @@ impl Kyde {
                 .into_any_element(),
             ]
         } else {
-            vec![
-                fold_all,
+            let mut tools = vec![fold_all];
+            // Pull Requests: one button for every PR with something new for an agent — code
+            // to review where you're asked, comments to action on yours — with how many.
+            #[cfg(feature = "terminal")]
+            if tab == SideTab::Prs {
+                let n = self.agents_bulk_targets().count();
+                if n > 0 {
+                    let tint = t.line_number;
+                    let count = n.to_string();
+                    bulk_w = 6.0 + 14.0 + 4.0 + text_w(&count, fs - 1.0) + 6.0 + 2.0;
+                    tools.push(
+                        div()
+                            .id("agents-bulk")
+                            .debug_selector(|| "agents-bulk".into())
+                            .group("agents-bulk")
+                            .tooltip(ui::tip(format!(
+                                "{n} pull request{} with something new — review the ones you're \
+                                 asked to, action the comments on yours",
+                                if n == 1 { "" } else { "s" }
+                            )))
+                            .flex()
+                            .flex_row()
+                            .flex_none()
+                            .items_center()
+                            .gap_1()
+                            .h(px(22.0))
+                            .px_1p5()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .text_size(px(fs - 1.0))
+                            .text_color(tint)
+                            .hover({
+                                let over = chrome::side_hover(cx);
+                                move |d| d.bg(over).text_color(t.text)
+                            })
+                            .child(
+                                svg()
+                                    .path("icons/list-checks.svg")
+                                    .size(px(14.0))
+                                    .text_color(tint)
+                                    .group_hover("agents-bulk", |s| s.text_color(t.text)),
+                            )
+                            .child(SharedString::from(count))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _e, _w, cx| this.agents_bulk_open(cx)),
+                            )
+                            .into_any_element(),
+                    );
+                }
+            }
+            tools.push(
                 icon(
                     "agents-gh-refresh",
                     "icons/rotate-ccw.svg",
@@ -5987,16 +6499,23 @@ impl Kyde {
                     MouseButton::Left,
                     cx.listener(|this, _e, _w, cx| {
                         let tab = this.agents.side_tab;
+                        // Asked for: the bulk button's PRs are read again too.
+                        #[cfg(feature = "terminal")]
+                        this.agents.pr_activity_at.clear();
                         this.agents_refresh_gh(tab, false, cx);
                     }),
                 )
                 .into_any_element(),
-            ]
+            );
+            tools
         };
         // What room the tabs have beside the tools + the Agents-only toggle (22 px icons,
-        // 2 px gaps, 6 px padding each side); the ones that don't fit go behind a ▾ menu.
+        // 2 px gaps, 6 px padding each side; the bulk button is wider, measured); the ones
+        // that don't fit go behind a ▾ menu. The toggle sits up beside the traffic lights
+        // when an Agents-only window leaves that strip free.
+        let icons = tools.len() + usize::from(!toggle_up) - usize::from(bulk_w > 0.0);
         #[allow(clippy::cast_precision_loss)]
-        let avail = self.agents.sidebar_w - 12.0 - (tools.len() + 1) as f32 * 24.0 - 4.0;
+        let avail = self.agents.sidebar_w - 12.0 - icons as f32 * 24.0 - bulk_w - 4.0;
         let active = SIDE_TABS.iter().position(|t| t.0 == tab).unwrap_or(0);
         // Segments abut; pills stand apart.
         let gap = if native { 0.0 } else { 2.0 };
@@ -6063,26 +6582,7 @@ impl Kyde {
                     .children(more),
             )
             .children(tools)
-            .child({
-                let only = self.agents.cfg.agents_only;
-                icon(
-                    "agents-only",
-                    if only {
-                        "icons/minimize-2.svg"
-                    } else {
-                        "icons/maximize-2.svg"
-                    },
-                    if only {
-                        "Show the full IDE".into()
-                    } else {
-                        "Agents only — hide the rest of the IDE".into()
-                    },
-                )
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _e, _w, cx| this.agents_set_only(!only, cx)),
-                )
-            });
+            .when(!toggle_up, |d| d.child(only_toggle(cx)));
         let rows: Vec<gpui::AnyElement> = match tab {
             SideTab::Code => self.agents_code_rows(cx),
             other => self.agents_gh_tree(other, cx),
@@ -6110,16 +6610,32 @@ impl Kyde {
                 _ => d.h_full(),
             })
             .bg(chrome::side_fill(cx))
-            // An Agents-only window over glass has no title row: clear the traffic lights.
-            .when(self.agents_only() && chrome::glass_on(cx), |d| {
-                d.pt(px(40.0 - theme::FRAME_GAP))
-            })
             .rounded(px(theme::ISLAND_RADIUS))
             .overflow_hidden()
             .font_family(ui)
             // Compact, herdr-dense: the UI size — the same as the agent terminals beside it.
             .text_size(px(t.ui_font_size))
             .text_color(chrome::side_text(cx))
+            // An Agents-only window over glass has no title row: clear the traffic lights,
+            // with the Agents-only toggle at the strip's far end.
+            .when(toggle_up, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .flex_none()
+                        .h(px(40.0 - theme::FRAME_GAP))
+                        .px_1p5()
+                        .child(
+                            div()
+                                .flex_1()
+                                .h_full()
+                                .window_control_area(gpui::WindowControlArea::Drag),
+                        )
+                        .child(only_toggle(cx)),
+                )
+            })
             .child(header)
             .when(tab != SideTab::Code, |d| {
                 d.child(self.render_agents_gh_filters(cx))
@@ -7011,20 +7527,7 @@ impl Kyde {
             ));
         }
         // What Action comments hands over: every thread still open on GitHub.
-        self.agents.gh_unresolved = threads
-            .iter()
-            .filter(|t| t.resolved == Some(false))
-            .map(|t| crate::agents::Feedback {
-                path: Some(t.path.clone()),
-                line: t.line,
-                context: Vec::new(),
-                comments: t
-                    .comments
-                    .iter()
-                    .map(|(a, _, b)| (a.clone(), b.clone()))
-                    .collect(),
-            })
-            .collect();
+        self.agents.gh_unresolved = unresolved_feedback(&threads);
         let mut threads: Vec<Option<kyde_git::github::ReviewThread>> =
             threads.into_iter().map(Some).collect();
         let thread_view = |t: kyde_git::github::ReviewThread, cx: &mut Context<Self>| {
@@ -10299,6 +10802,16 @@ impl Kyde {
         div().into_any_element()
     }
 
+    /// No terminal, no agents to hand PRs to.
+    #[cfg(not(feature = "terminal"))]
+    pub(crate) fn agents_bulk_confirmed(&mut self, _cx: &mut Context<Self>) {}
+
+    /// No terminal, no agents — the bulk window has nothing to list.
+    #[cfg(not(feature = "terminal"))]
+    pub(crate) fn render_bulk_prs_body(&mut self, _cx: &mut Context<Self>) -> gpui::AnyElement {
+        div().into_any_element()
+    }
+
     /// No terminal, no tabs to close.
     #[cfg(not(feature = "terminal"))]
     pub(crate) fn render_close_tabs_body(&mut self, _cx: &mut Context<Self>) -> gpui::AnyElement {
@@ -10544,6 +11057,14 @@ impl RowAct {
     }
 }
 
+#[cfg(feature = "terminal")]
+impl BulkTargets {
+    /// How many pull requests there are — none in both (yours vs. other people's).
+    pub(crate) fn count(&self) -> usize {
+        self.review.len() + self.comments.len()
+    }
+}
+
 /// Where a pull request's review stands (see `agents_review_state`).
 enum ReviewState {
     /// No review worktree yet.
@@ -10676,6 +11197,26 @@ fn gh_status<T>(list: Option<&GhList<T>>) -> (usize, bool, Option<&str>) {
 }
 
 /// A muted one-liner in the Issues / Pull Requests list (loading, empty, gh's error).
+/// What Action comments hands over: every review thread still open on GitHub.
+fn unresolved_feedback(
+    threads: &[kyde_git::github::ReviewThread],
+) -> Vec<crate::agents::Feedback> {
+    threads
+        .iter()
+        .filter(|t| t.resolved == Some(false))
+        .map(|t| crate::agents::Feedback {
+            path: Some(t.path.clone()),
+            line: t.line,
+            context: Vec::new(),
+            comments: t
+                .comments
+                .iter()
+                .map(|(a, _, b)| (a.clone(), b.clone()))
+                .collect(),
+        })
+        .collect()
+}
+
 fn gh_note(text: impl Into<SharedString>) -> gpui::AnyElement {
     let t = theme::get();
     div()
