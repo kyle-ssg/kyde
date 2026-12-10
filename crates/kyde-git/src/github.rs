@@ -229,6 +229,128 @@ pub fn prs(dir: &Path, filter: PrFilter, search: &str) -> Result<Vec<PullRequest
         .collect())
 }
 
+/// Where an open pull request stands for you: what the Agents view's bulk button decides on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrActivity {
+    /// The pull request itself.
+    pub pr: PullRequest,
+    /// You opened it.
+    pub mine: bool,
+    /// Someone else's, with your review requested or assigned to you.
+    pub asked: bool,
+    /// Its head commit — a new one means there's new code to review.
+    pub head_oid: String,
+    /// How many of its review threads are unresolved (counted on your own only).
+    pub unresolved: usize,
+    /// When someone other than you last commented on an unresolved thread (ISO 8601; empty
+    /// when nobody has) — a later one means there's new feedback to act on.
+    pub feedback_at: String,
+}
+
+#[derive(Deserialize)]
+struct RawActivity {
+    number: u64,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    author: String,
+    #[serde(default)]
+    head: String,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    mine: bool,
+    #[serde(default)]
+    asked: bool,
+    #[serde(default)]
+    oid: String,
+    #[serde(default)]
+    unresolved: usize,
+    #[serde(default)]
+    feedback_at: String,
+}
+
+/// The open pull requests in `dir`'s GitHub repo that are yours to deal with
+/// ([`PrActivity`]): the ones you opened, and other people's with your review requested or
+/// assigned to you (up to 30 of each) — one GraphQL call, whatever the Pull Requests list is
+/// filtered to.
+pub fn pr_activity(dir: &Path) -> Result<Vec<PrActivity>> {
+    const QUERY: &str = "query($mine:String!,$asked:String!,$assigned:String!){viewer{login} \
+        mine:search(query:$mine,type:ISSUE,first:30){nodes{... on PullRequest{...f \
+        reviewThreads(last:30){nodes{isResolved comments(last:5){nodes{createdAt \
+        author{login}}}}}}}} asked:search(query:$asked,type:ISSUE,first:30){nodes{...f}} \
+        assigned:search(query:$assigned,type:ISSUE,first:30){nodes{...f}}} fragment f on \
+        PullRequest{number title url isDraft headRefName headRefOid author{login}}";
+    // Yours with their unresolved threads and the newest word on them from anyone else;
+    // then the ones you're asked about, once each.
+    const JQ: &str = "def base: {number, title, url, draft: .isDraft, head: .headRefName, \
+        oid: .headRefOid, author: (.author.login // \"\")}; .data as $d | $d.viewer.login as $me | \
+        ($d.mine.nodes[] | select(.number != null) | [.reviewThreads.nodes[] | \
+        select(.isResolved | not)] as $open | base + {mine: true, asked: false, unresolved: \
+        ($open | length), feedback_at: ([$open[].comments.nodes[] | select(.author.login != $me) \
+        | .createdAt] | max // \"\")}), ([$d.asked.nodes[], $d.assigned.nodes[]] | \
+        map(select(.number != null and .author.login != $me)) | unique_by(.number) | .[] | base \
+        + {mine: false, asked: true, unresolved: 0, feedback_at: \"\"})";
+    const OPEN: &str = "repo:{owner}/{repo} is:pr is:open";
+    let raw = gh(
+        dir,
+        &[
+            "api",
+            "graphql",
+            // `-F` (not `-f`) so gh fills `{owner}` / `{repo}` in.
+            "-F",
+            &format!("mine={OPEN} author:@me"),
+            "-F",
+            &format!("asked={OPEN} review-requested:@me"),
+            "-F",
+            &format!("assigned={OPEN} assignee:@me"),
+            "-f",
+            &format!("query={QUERY}"),
+            "--jq",
+            JQ,
+        ],
+    )?;
+    parse_pr_activity(&raw)
+}
+
+/// Parse [`pr_activity`]'s output: one JSON object per line.
+///
+/// ```
+/// let v = kyde_git::github::parse_pr_activity(concat!(
+///     r#"{"number":7,"title":"Fix","author":"amy","head":"fix","mine":false,"asked":true,"#,
+///     r#""oid":"abc","unresolved":0,"feedback_at":""}"#,
+/// )).unwrap();
+/// assert_eq!((v[0].pr.number, v[0].asked, v[0].head_oid.as_str()), (7, true, "abc"));
+/// ```
+pub fn parse_pr_activity(text: &str) -> Result<Vec<PrActivity>> {
+    text.lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| {
+            let r: RawActivity = serde_json::from_str(l).map_err(|source| GitError::Json {
+                what: "gh api graphql pullRequests".into(),
+                source,
+            })?;
+            Ok(PrActivity {
+                pr: PullRequest {
+                    number: r.number,
+                    title: r.title,
+                    url: r.url,
+                    author: r.author,
+                    head: r.head,
+                    draft: r.draft,
+                },
+                mine: r.mine,
+                asked: r.asked,
+                head_oid: r.oid,
+                unresolved: r.unresolved,
+                feedback_at: r.feedback_at,
+            })
+        })
+        .collect()
+}
+
 /// Check out pull request `number`'s branch in the worktree at `dir` (`gh pr checkout`, which
 /// handles forks and sets the branch up to push back to the PR).
 pub fn pr_checkout(dir: &Path, number: u64) -> Result<()> {

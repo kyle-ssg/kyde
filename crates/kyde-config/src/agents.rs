@@ -213,6 +213,33 @@ pub struct AgentsCfg {
     /// The prompt for reviewing a pull request again. Blank = the default.
     #[serde(default)]
     pub rereview_prompt: String,
+    /// What was last handed to an agent on each open pull request, keyed by [`pr_key`] — so
+    /// the bulk button offers it again only once there's something new.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub pr_acted: std::collections::BTreeMap<String, PrActed>,
+}
+
+/// What was last handed to an agent on one pull request.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Debug, Default)]
+pub struct PrActed {
+    /// The head commit a review was started on (empty: never reviewed).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reviewed_head: String,
+    /// The newest review comment there was when its comments were last actioned (ISO 8601;
+    /// empty: never actioned).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub comments_at: String,
+}
+
+/// [`AgentsCfg::pr_acted`]'s key for pull request `number` in project `space`.
+///
+/// ```
+/// let k = kyde_config::agents::pr_key(std::path::Path::new("/src/app"), 12);
+/// assert_eq!(k, "/src/app#12");
+/// ```
+#[must_use]
+pub fn pr_key(space: &Path, number: u64) -> String {
+    format!("{}#{number}", space.display())
 }
 
 /// The standard prompt an issue's agent starts with.
@@ -367,6 +394,7 @@ impl Default for AgentsCfg {
             issue_prompt: String::new(),
             review_prompt: String::new(),
             rereview_prompt: String::new(),
+            pr_acted: std::collections::BTreeMap::new(),
         }
     }
 }
