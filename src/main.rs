@@ -8660,7 +8660,10 @@ mod gpui_smoke_tests {
         handle
             .update(&mut vcx, |k, _w, _cx| {
                 let b = k.agents_bulk_targets();
-                assert_eq!((numbers(&b.review), numbers(&b.comments)), (vec![1, 4], vec![5]));
+                assert_eq!(
+                    (numbers(&b.review), numbers(&b.comments)),
+                    (vec![1, 4], vec![5])
+                );
                 assert_eq!(b.count(), 3);
             })
             .unwrap();
@@ -8682,14 +8685,20 @@ mod gpui_smoke_tests {
                 k.agents_mark_acted(&dir, 4, false, cx);
                 k.agents_mark_acted(&dir, 5, true, cx);
                 let b = k.agents_bulk_targets();
-                assert_eq!((numbers(&b.review), numbers(&b.comments)), (vec![1], vec![]));
+                assert_eq!(
+                    (numbers(&b.review), numbers(&b.comments)),
+                    (vec![1], vec![])
+                );
                 // A new comment on #5 and a new commit on #4: back they come.
                 if let Some(list) = k.agents.pr_activity.get_mut(&dir) {
                     list[3].head_oid = "o4-newer".into();
                     list[4].feedback_at = "2026-12-03T10:00:00Z".into();
                 }
                 let b = k.agents_bulk_targets();
-                assert_eq!((numbers(&b.review), numbers(&b.comments)), (vec![1, 4], vec![5]));
+                assert_eq!(
+                    (numbers(&b.review), numbers(&b.comments)),
+                    (vec![1, 4], vec![5])
+                );
             })
             .unwrap();
     }

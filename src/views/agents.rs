@@ -4379,9 +4379,9 @@ impl Kyde {
                 if a.mine && a.unresolved > 0 {
                     // ISO 8601 stamps in one zone order as text; never actioned = "".
                     let seen = acted.map_or("", |p| p.comments_at.as_str());
-                    let wt = self.agents_pr_worktree(space, &a.pr).unwrap_or_else(|| {
-                        kyde_config::agents::worktree_path(space, &folder)
-                    });
+                    let wt = self
+                        .agents_pr_worktree(space, &a.pr)
+                        .unwrap_or_else(|| kyde_config::agents::worktree_path(space, &folder));
                     let queued = self.agents.feedback.contains_key(&wt);
                     if a.feedback_at.as_str() > seen && !queued {
                         out.comments.push(job());
@@ -11196,11 +11196,8 @@ fn gh_status<T>(list: Option<&GhList<T>>) -> (usize, bool, Option<&str>) {
     }
 }
 
-/// A muted one-liner in the Issues / Pull Requests list (loading, empty, gh's error).
 /// What Action comments hands over: every review thread still open on GitHub.
-fn unresolved_feedback(
-    threads: &[kyde_git::github::ReviewThread],
-) -> Vec<crate::agents::Feedback> {
+fn unresolved_feedback(threads: &[kyde_git::github::ReviewThread]) -> Vec<crate::agents::Feedback> {
     threads
         .iter()
         .filter(|t| t.resolved == Some(false))
@@ -11217,6 +11214,7 @@ fn unresolved_feedback(
         .collect()
 }
 
+/// A muted one-liner in the Issues / Pull Requests list (loading, empty, gh's error).
 fn gh_note(text: impl Into<SharedString>) -> gpui::AnyElement {
     let t = theme::get();
     div()
