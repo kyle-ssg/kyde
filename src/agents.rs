@@ -1886,6 +1886,27 @@ pub(crate) fn sync_main(space: &std::path::Path) -> Option<MainSync> {
     })
 }
 
+/// Bring a space's own checkout home once nothing is open in it: left on another branch with
+/// no work of its own there (nothing uncommitted, nothing unpushed — what removing a linked
+/// worktree asks, see [`read_git`]), it goes back to the default branch, then catches up
+/// ([`sync_main`]). The branch it leaves stays. Work in progress, a detached HEAD or a switch
+/// git refuses (the default branch is checked out elsewhere) leaves it where it is.
+/// `pr_head`: the commit its branch's pull request was merged at, if it has one. Runs git +
+/// network: call it off the UI thread.
+pub(crate) fn return_to_main(space: &std::path::Path, pr_head: Option<&str>) -> Option<MainSync> {
+    let repo = kyde_git::Repo::discover(space).ok()?;
+    let remote = repo.remote_default()?;
+    let local = remote.split_once('/').map_or(remote.as_str(), |(_, b)| b);
+    if let Some((Some(branch), g)) = read_git(space, pr_head) {
+        // `same` files are no work either, but a switch would carry them along.
+        if branch != local && g.settled() && g.same == 0 {
+            // Refused: `sync_main` says it's still off the mainline.
+            let _ = repo.checkout(local);
+        }
+    }
+    sync_main(space)
+}
+
 /// Drop every change in `files` — but only when each holds nothing `mainline` lacks
 /// ([`landed_changes`]) and HEAD has no commit of its own: a checkout left behind holding
 /// changes that have landed since. Loses nothing (every dropped version is in the
@@ -3643,6 +3664,53 @@ mod tests {
             Some(MainSync::Failed("uncommitted changes".into()))
         );
         assert_eq!(read("b.txt"), "mine\n");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A project's checkout left on a branch goes back to the latest main once that branch
+    /// has nothing unpushed; a commit only it has keeps it there.
+    #[test]
+    fn return_to_main_leaves_a_pushed_branch_but_not_unpushed_work() {
+        let base = std::env::temp_dir().join(format!("kyde-to-main-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (up, local) = (base.join("up"), base.join("local"));
+        std::fs::create_dir_all(&up).unwrap();
+        let git = |dir: &std::path::Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .current_dir(dir)
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_INDEX_FILE")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}");
+        };
+        let commit = |dir: &std::path::Path, file: &str| {
+            std::fs::write(dir.join(file), "x\n").unwrap();
+            git(dir, &["add", "-A"]);
+            git(dir, &["commit", "-qm", file]);
+        };
+        git(&up, &["init", "-q", "-b", "main"]);
+        commit(&up, "a.txt");
+        git(&base, &["clone", "-q", "up", "local"]);
+        let branch = || kyde_git::Repo::discover(&local).unwrap().current_branch();
+        git(&local, &["checkout", "-qb", "task"]);
+        commit(&local, "task.txt");
+        assert_eq!(
+            return_to_main(&local, None),
+            Some(MainSync::OffBranch("task".into())),
+            "a commit to push: left on its branch"
+        );
+        git(&local, &["push", "-q", "-u", "origin", "task"]);
+        commit(&up, "b.txt");
+        assert_eq!(
+            return_to_main(&local, None),
+            Some(MainSync::Synced("origin/main".into()))
+        );
+        assert_eq!(branch().as_deref(), Some("main"));
+        assert!(local.join("b.txt").exists(), "caught up with main");
         let _ = std::fs::remove_dir_all(&base);
     }
 

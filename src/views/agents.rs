@@ -3017,11 +3017,41 @@ impl Kyde {
             if self.agents.cfg.is_scratch(wt) {
                 self.agents_forget_worktree(wt, cx);
             }
+            self.agents_return_to_main(wt, cx);
         }
         self.agents_keep_done(stopped, &[], cx);
         self.agents.focus_pending = true;
         self.agents_save(cx);
         cx.notify();
+    }
+
+    /// Worktree `wt`'s last tab has closed. A project's own checkout is never removed, so
+    /// this is when it goes home — off the branch it was left on (kept) and onto the latest
+    /// main, in the background — unless it holds work of its own
+    /// (`agents::return_to_main`) or a background agent is still at work in it.
+    fn agents_return_to_main(&mut self, wt: &Path, cx: &mut Context<Self>) {
+        if !self.agents.cfg.spaces.iter().any(|s| s.path == wt)
+            || self.agents_subs_in(wt).next().is_some()
+        {
+            return;
+        }
+        let pr_head = self.agents_pr_head(wt).map(str::to_string);
+        let wt = wt.to_path_buf();
+        cx.spawn(async move |this, cx| {
+            let dir = wt.clone();
+            let res = cx
+                .background_executor()
+                .spawn(async move { crate::agents::return_to_main(&dir, pr_head.as_deref()) })
+                .await;
+            this.update(cx, |this, cx| {
+                if let Some(r) = res {
+                    this.agents.main_sync.insert(wt, r);
+                }
+                this.agents_refresh_branches(cx);
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Close the tabs `ids` — asking first, in a native window, when any of them isn't seen as
