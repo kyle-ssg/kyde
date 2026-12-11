@@ -183,11 +183,37 @@ impl Kyde {
                     // (No gap added: the row's own gap plus the project switcher's padding
                     // already put its badge where the panel's content starts.)
                     let w = px(x.max(chrome::TITLE_INSET));
+                    // Over the Agents sidebar its Agents-only toggle sits up here, at the
+                    // sidebar's right edge and as low as in an Agents-only window's strip
+                    // there — the same spot, so it doesn't jump as it's clicked.
+                    let toggle = (!only
+                        && self.mode == Mode::Agents
+                        && !self.diff_view_open
+                        && !self.agents.sidebar_hidden
+                        && !self.term_shown().1)
+                        .then(|| self.agents_only_toggle(cx));
                     d.child(
-                        chrome::drag_area(client, &self.chrome.drag_armed)
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
                             .flex_none()
                             .flex_basis(w)
-                            .w(w),
+                            .w(w)
+                            .h_full()
+                            .child(chrome::drag_area(client, &self.chrome.drag_armed))
+                            .when_some(toggle, |d, toggle| {
+                                d.child(
+                                    div()
+                                        .flex_none()
+                                        .h_full()
+                                        .flex()
+                                        .items_center()
+                                        .pt(px(theme::FRAME_GAP))
+                                        .pr_1p5()
+                                        .child(toggle),
+                                )
+                            }),
                     )
                 }
                 None => d.pl(px(chrome::TITLE_INSET)),

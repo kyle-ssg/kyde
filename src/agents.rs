@@ -2032,6 +2032,55 @@ pub(crate) const PROMPT_LINE_MAX: usize = 400;
 /// The most of one comment handed over (bytes); a longer one is cut.
 const FEEDBACK_BODY_MAX: usize = 4000;
 
+/// How [`feedback_prompt`] starts, up to the PR's number — what [`feedback_prompted_at`]
+/// finds it by in a session.
+const FEEDBACK_LEAD: &str = "Please address the review feedback below on pull request #";
+
+/// When review feedback on pull request `number` was last handed to an agent in worktree
+/// `wt`: the newest prompt [`feedback_prompt`] wrote for it in the worktree's Claude Code
+/// sessions, as an ISO 8601 stamp to the second — GitHub's form, so it orders against a PR's
+/// comment times as text. `None` when there's none. File IO: call it off the UI thread.
+pub(crate) fn feedback_prompted_at(wt: &std::path::Path, number: u64) -> Option<String> {
+    std::fs::read_dir(claude_project_dir(wt)?)
+        .ok()?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "jsonl"))
+        .filter_map(|p| std::fs::File::open(p).ok())
+        .filter_map(|f| feedback_prompted_in(std::io::BufReader::new(f), number))
+        .max()
+}
+
+/// [`feedback_prompted_at`] in one session file: only a prompt you (or Kyde) typed counts —
+/// never a reply or a tool's output that quotes one.
+fn feedback_prompted_in(session: impl std::io::BufRead, number: u64) -> Option<String> {
+    use serde_json::Value;
+    let mark = format!("{FEEDBACK_LEAD}{number} ");
+    session
+        .split(b'\n')
+        .map_while(Result::ok)
+        // Cheap first: most lines aren't it, and a session can run to hundreds of megabytes.
+        .filter(|l| std::str::from_utf8(l).is_ok_and(|l| l.contains(&mark)))
+        .filter_map(|l| {
+            let v: Value = serde_json::from_slice(&l).ok()?;
+            if v.get("type")?.as_str()? != "user" {
+                return None;
+            }
+            let content = v.get("message")?.get("content")?;
+            let text = content.as_str().or_else(|| {
+                let first = content.as_array()?.first()?;
+                (first.get("type")?.as_str()? == "text").then(|| first.get("text")?.as_str())?
+            })?;
+            if !text.trim_start().starts_with(&mark) {
+                return None;
+            }
+            // "2026-11-20T16:34:33.270Z" → "2026-11-20T16:34:33Z".
+            let at = v.get("timestamp")?.as_str()?.get(..19)?;
+            (at.as_bytes().get(10) == Some(&b'T')).then(|| format!("{at}Z"))
+        })
+        .max()
+}
+
 /// The prompt that hands review feedback on `pr` to an agent in its worktree: each item with
 /// where it is, who said it and what (quoted), then how to go about it. The comments are
 /// third-party text typed into a terminal, so control characters are dropped (only line
@@ -2042,8 +2091,7 @@ pub(crate) fn feedback_prompt(pr: &kyde_git::github::PullRequest, items: &[Feedb
         &mut out,
         "",
         &format!(
-            "Please address the review feedback below on pull request #{} \"{}\" ({}), branch \
-             {}. You're in its worktree.",
+            "{FEEDBACK_LEAD}{} \"{}\" ({}), branch {}. You're in its worktree.",
             pr.number,
             typeable(&pr.title),
             typeable(&pr.url),
@@ -2917,6 +2965,63 @@ mod tests {
             "its tools ran in that turn"
         );
         assert!(!woke_itself(&[woke, typed]), "you've typed since");
+    }
+
+    /// Comments handed over before Kyde kept a record are found by the prompt that handed
+    /// them: only one you typed for that PR counts — never a reply or a tool's output quoting
+    /// it, nor another PR's — the newest wins, to the second as GitHub stamps.
+    #[test]
+    fn feedback_prompted_finds_only_the_prompt_for_that_pr() {
+        let pr = |number| kyde_git::github::PullRequest {
+            number,
+            title: "Fix it".into(),
+            url: "https://github.com/o/r/pull/1".into(),
+            author: "me".into(),
+            head: "fix".into(),
+            draft: false,
+        };
+        let item = Feedback {
+            path: None,
+            line: None,
+            context: Vec::new(),
+            comments: vec![("ana".into(), "Rename this.".into())],
+        };
+        let line = |kind: &str, content: serde_json::Value, at: &str| {
+            serde_json::json!({
+                "type": kind,
+                "message": { "role": kind, "content": content },
+                "timestamp": at,
+            })
+            .to_string()
+        };
+        let typed = |n, at| {
+            line(
+                "user",
+                feedback_prompt(&pr(n), std::slice::from_ref(&item)).into(),
+                at,
+            )
+        };
+        let quoted = serde_json::json!([{
+            "type": "tool_result",
+            "content": feedback_prompt(&pr(42), std::slice::from_ref(&item)),
+        }]);
+        let session = [
+            typed(42, "2026-11-20T16:34:33.270Z"),
+            line(
+                "assistant",
+                feedback_prompt(&pr(42), &[]).into(),
+                "2026-11-25T09:00:00.000Z",
+            ),
+            line("user", quoted, "2026-11-26T09:00:00.000Z"),
+            typed(420, "2026-11-27T09:00:00.000Z"),
+            typed(42, "2026-11-22T08:00:00.000Z"),
+        ]
+        .join("\n");
+        assert_eq!(
+            feedback_prompted_in(session.as_bytes(), 42).as_deref(),
+            Some("2026-11-22T08:00:00Z")
+        );
+        assert_eq!(feedback_prompted_in(session.as_bytes(), 7), None);
     }
 
     #[test]

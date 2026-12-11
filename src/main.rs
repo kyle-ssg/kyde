@@ -1468,6 +1468,10 @@ struct AgentsView {
     /// When each project's was last asked for (it's throttled).
     #[cfg(feature = "terminal")]
     pr_activity_at: std::collections::HashMap<PathBuf, std::time::Instant>,
+    /// The PRs (`pr_key`) already looked at for what was handed over before Kyde kept a
+    /// record of it (`agents_recover_acted`) — once a run each.
+    #[cfg(feature = "terminal")]
+    pr_recovered: std::collections::HashSet<String>,
     /// Assigned issues / open PRs per project.
     issues: std::collections::HashMap<PathBuf, GhList<kyde_git::github::Issue>>,
     /// Whose issues / which PRs those tabs list, and the search narrowing both.
@@ -1605,6 +1609,9 @@ struct AgentsView {
     /// Its rows unticked: (Action comments rather than Review, project, PR number).
     #[cfg(feature = "terminal")]
     bulk_skip: std::collections::HashSet<(bool, PathBuf, u64)>,
+    /// Its projects folded shut.
+    #[cfg(feature = "terminal")]
+    bulk_folded: std::collections::HashSet<PathBuf>,
     /// A main sync is in flight / when the last one finished (throttle).
     main_syncing: bool,
     main_synced_at: Option<std::time::Instant>,
@@ -1853,7 +1860,7 @@ struct GhThread {
 #[cfg(feature = "terminal")]
 type PrJob = (PathBuf, kyde_git::github::PrActivity);
 
-/// The pull requests the Pull Requests tab's bulk button acts on (`agents_bulk_targets`).
+/// The pull requests the Agents header's bulk button acts on (`agents_bulk_targets`).
 #[cfg(feature = "terminal")]
 #[derive(Default, Clone)]
 struct BulkTargets {
@@ -2129,6 +2136,8 @@ impl AgentsView {
             pr_activity: std::collections::HashMap::new(),
             #[cfg(feature = "terminal")]
             pr_activity_at: std::collections::HashMap::new(),
+            #[cfg(feature = "terminal")]
+            pr_recovered: std::collections::HashSet::new(),
             issues: std::collections::HashMap::new(),
             issue_filter: kyde_git::github::IssueFilter::default(),
             pr_filter: kyde_git::github::PrFilter::default(),
@@ -2205,6 +2214,8 @@ impl AgentsView {
             bulk: BulkTargets::default(),
             #[cfg(feature = "terminal")]
             bulk_skip: std::collections::HashSet::new(),
+            #[cfg(feature = "terminal")]
+            bulk_folded: std::collections::HashSet::new(),
             main_syncing: false,
             main_synced_at: None,
             sidebar_w: 330.0,
@@ -3913,6 +3924,9 @@ impl gpui::AssetSource for Assets {
             "icons/bot.svg" => include_bytes!("../assets/icons/bot.svg"),
             "icons/eraser.svg" => include_bytes!("../assets/icons/eraser.svg"),
             "icons/list-checks.svg" => include_bytes!("../assets/icons/list-checks.svg"),
+            // Its window's rows: a review to start / comments to action.
+            "icons/eye.svg" => include_bytes!("../assets/icons/eye.svg"),
+            "icons/message-square.svg" => include_bytes!("../assets/icons/message-square.svg"),
             "icons/pin.svg" => include_bytes!("../assets/icons/pin.svg"),
             "icons/pin-off.svg" => include_bytes!("../assets/icons/pin-off.svg"),
             "icons/info.svg" => include_bytes!("../assets/icons/info.svg"),
@@ -4567,10 +4581,13 @@ fn apply_shot(view: &mut Kyde, name: &str, window: &mut Window, cx: &mut Context
         // validation): the sidebar footer's ⊕ menu open. `agents-model` (manual, validation):
         // the on-screen tab's model menu open, in its pane's bottom-right corner, beside its
         // quick actions. `agents-actions` (the site's hero): the Actions palette open over it,
-        // on glass with KYDE_SHOT_OWN_FINDER; KYDE_SHOT_QUERY types into it.
+        // on glass with KYDE_SHOT_OWN_FINDER; KYDE_SHOT_QUERY types into it. `agents-bulk`
+        // (manual, validation): KYDE_SHOT_PROJECTS (`:`-separated git repos, no remote) as more
+        // projects, made-up PRs for each, and the bulk PR window open — the first project
+        // with a row unticked, the last folded.
         #[cfg(feature = "terminal")]
         "agents" | "agents-background" | "agents-code" | "agents-groups" | "agents-add"
-        | "agents-model" | "agents-actions" => {
+        | "agents-model" | "agents-actions" | "agents-bulk" => {
             // Real paths, as git lists them (a symlinked fixture dir would show twice).
             let real = |p: PathBuf| p.canonicalize().unwrap_or(p);
             let root = std::env::var("KYDE_SHOT_REPO")
@@ -4734,6 +4751,93 @@ fn apply_shot(view: &mut Kyde, name: &str, window: &mut Window, cx: &mut Context
                 // KYDE_SHOT_SUB: which of them is on screen (`a0` = the finished one).
                 view.agents.sub_shown = std::env::var("KYDE_SHOT_SUB").ok();
                 view.agents_select(there.clone(), cx);
+            }
+            if name == "agents-bulk" {
+                use kyde_git::github::{PrActivity, PullRequest};
+                let first = view.agents.cfg.spaces[0].path.clone();
+                let more: Vec<PathBuf> = std::env::var("KYDE_SHOT_PROJECTS")
+                    .unwrap_or_default()
+                    .split(':')
+                    .filter(|s| !s.is_empty())
+                    .map(|s| real(PathBuf::from(s)))
+                    .collect();
+                for p in &more {
+                    view.agents.cfg.spaces.push(kyde_config::agents::Space {
+                        path: p.clone(),
+                        ..Default::default()
+                    });
+                }
+                // (number, title, author, branch, yours, unresolved threads)
+                let pr = |(number, title, author, head, mine, unresolved): (
+                    u64,
+                    &str,
+                    &str,
+                    &str,
+                    bool,
+                    usize,
+                )| PrActivity {
+                    pr: PullRequest {
+                        number,
+                        title: title.into(),
+                        url: String::new(),
+                        author: author.into(),
+                        head: head.into(),
+                        draft: false,
+                    },
+                    mine,
+                    asked: !mine,
+                    head_oid: format!("o{number}"),
+                    unresolved,
+                    feedback_at: if mine { "2026-12-10T10:00:00Z" } else { "" }.into(),
+                };
+                let seeds = [
+                    vec![
+                        (
+                            312,
+                            "Fold the bulk window by project",
+                            "sam",
+                            "bulk-fold",
+                            false,
+                            0,
+                        ),
+                        (308, "Find: whole-word toggle", "ana", "find-word", false, 0),
+                        (
+                            305,
+                            "Resume a worktree's sessions on open",
+                            "you",
+                            "resume",
+                            true,
+                            3,
+                        ),
+                    ],
+                    vec![
+                        (88, "Pricing page: annual toggle", "lee", "annual", false, 0),
+                        (84, "Blog: RSS feed", "you", "rss", true, 1),
+                    ],
+                    vec![(
+                        41,
+                        "Rate-limit the webhook route",
+                        "kim",
+                        "rate-limit",
+                        false,
+                        0,
+                    )],
+                ];
+                for (space, list) in std::iter::once(first.clone()).chain(more).zip(seeds) {
+                    view.agents.git_spaces.insert(space.clone());
+                    // Fresh, so nothing asks GitHub over the seeded lists.
+                    view.agents
+                        .pr_activity_at
+                        .insert(space.clone(), std::time::Instant::now());
+                    view.agents
+                        .pr_activity
+                        .insert(space, list.into_iter().map(pr).collect());
+                }
+                view.agents_bulk_open(cx);
+                view.agents.bulk_skip.insert((false, first, 308));
+                if let Some(last) = view.agents.cfg.spaces.last() {
+                    view.agents.bulk_folded.insert(last.path.clone());
+                }
             }
             // The first worktree's code, its title-bar crumb naming it — KYDE_SHOT_WT_MENU: with
             // the crumb's worktree menu open.
@@ -8586,10 +8690,11 @@ mod gpui_smoke_tests {
             .unwrap();
     }
 
-    /// The Pull Requests tab's bulk button offers only what has something new for an agent:
+    /// The Agents header's bulk PR button (on every tab) offers only what's new for an agent:
     /// PRs you're asked to review at a head commit no agent has reviewed, and your own with
-    /// review comments newer than the ones last actioned. One window lists them all ticked;
-    /// handing one over takes it off the list until there's more.
+    /// review comments newer than the ones last actioned. One window lists them all ticked,
+    /// by project, each with a select-all; handing one over takes it off the list until
+    /// there's more.
     #[cfg(feature = "terminal")]
     #[gpui::test]
     fn agents_prs_bulk_offers_only_whats_new(cx: &mut TestAppContext) {
@@ -8650,7 +8755,8 @@ mod gpui_smoke_tests {
                         pr(7, true, false, "o7", 0, ""),
                     ],
                 );
-                k.agents.side_tab = SideTab::Prs;
+                // Outside the tabs: it's there on Code, not only on Pull Requests.
+                k.agents.side_tab = SideTab::Code;
                 cx.notify();
             })
             .unwrap();
@@ -8664,12 +8770,12 @@ mod gpui_smoke_tests {
                     (numbers(&b.review), numbers(&b.comments)),
                     (vec![1, 4], vec![5])
                 );
-                assert_eq!(b.count(), 3);
+                assert_eq!(k.agents_bulk_count(), 3, "the header's count agrees");
             })
             .unwrap();
         let bulk = vcx
             .debug_bounds("agents-bulk")
-            .expect("the Pull Requests tab's bulk button");
+            .expect("the bulk PR button, on every tab");
         vcx.simulate_click(bulk.center(), gpui::Modifiers::none());
         vcx.run_until_parked();
         handle
@@ -8677,6 +8783,25 @@ mod gpui_smoke_tests {
                 assert!(k.bulk_prs_win.is_some(), "it opens a window");
                 let (review, comments) = k.agents_bulk_ticked();
                 assert_eq!((review.len(), comments.len()), (2, 1), "all ticked");
+                // A project's checkbox: some unticked → tick them all; all ticked → untick
+                // them all — only that project's.
+                let other = dir.with_extension("other");
+                k.agents
+                    .bulk
+                    .review
+                    .push((other, pr(8, false, true, "o8", 0, "")));
+                k.agents.bulk_skip.insert((false, dir.clone(), 1));
+                k.agents_bulk_tick_project(&dir);
+                assert_eq!(
+                    k.agents_bulk_ticked().0.len(),
+                    3,
+                    "the project's ticked again"
+                );
+                k.agents_bulk_tick_project(&dir);
+                let (review, comments) = k.agents_bulk_ticked();
+                assert_eq!((numbers(&review), comments.len()), (vec![8], 0));
+                k.agents.bulk.review.pop();
+                k.agents.bulk_skip.clear();
                 // Untick #1's review: the run leaves it out.
                 k.agents.bulk_skip.insert((false, dir.clone(), 1));
                 let (review, _) = k.agents_bulk_ticked();
@@ -8698,6 +8823,146 @@ mod gpui_smoke_tests {
                 assert_eq!(
                     (numbers(&b.review), numbers(&b.comments)),
                     (vec![1, 4], vec![5])
+                );
+            })
+            .unwrap();
+    }
+
+    /// Reviews handed over before Kyde kept a record aren't offered again: a PR whose review
+    /// worktree already holds its head commit counts as reviewed at it. One with commits its
+    /// worktree lacks, or no worktree at all, is still offered.
+    #[cfg(feature = "terminal")]
+    #[gpui::test]
+    fn agents_prs_bulk_recovers_reviews_from_before_the_record(cx: &mut TestAppContext) {
+        use kyde_git::github::{PrActivity, PullRequest};
+        let (handle, dir) = boot(cx);
+        let wts = dir.with_extension("wts");
+        let _ = std::fs::remove_dir_all(&wts);
+        let (pr7, pr9) = (wts.join("pr-7"), wts.join("pr-9"));
+        for wt in [&pr7, &pr9] {
+            git(
+                &dir,
+                &["worktree", "add", "-q", "--detach", wt.to_str().unwrap()],
+            );
+        }
+        let out = std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&pr7)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .output()
+            .unwrap();
+        let head = String::from_utf8(out.stdout).unwrap().trim().to_string();
+        assert_eq!(head.len(), 40, "the worktree has a commit");
+        let pr = |number: u64, oid: &str| PrActivity {
+            pr: PullRequest {
+                number,
+                title: "t".into(),
+                url: String::new(),
+                author: "a".into(),
+                head: format!("h{number}"),
+                draft: false,
+            },
+            mine: false,
+            asked: true,
+            head_oid: oid.into(),
+            unresolved: 0,
+            feedback_at: String::new(),
+        };
+        handle
+            .update(cx, |k, _w, cx| {
+                k.agents.cfg.setup_done = true;
+                k.agents.cfg.spaces = vec![kyde_config::agents::Space {
+                    path: dir.clone(),
+                    worktrees: vec![pr7.clone(), pr9.clone()],
+                    ..Default::default()
+                }];
+                k.switch_mode(Mode::Agents, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let newer = "89abcdef89abcdef89abcdef89abcdef89abcdef";
+        handle
+            .update(cx, |k, _w, cx| {
+                // Seeded, so nothing asks GitHub.
+                k.agents
+                    .gh_fetched
+                    .insert(SideTab::Prs, std::time::Instant::now());
+                k.agents.git_spaces.insert(dir.clone());
+                k.agents_set_pr_activity(
+                    dir.clone(),
+                    vec![pr(7, &head), pr(8, &head), pr(9, newer)],
+                    cx,
+                );
+            })
+            .unwrap();
+        cx.run_until_parked();
+        handle
+            .update(cx, |k, _w, _cx| {
+                let b = k.agents_bulk_targets();
+                let review: Vec<u64> = b.review.iter().map(|(_, a)| a.pr.number).collect();
+                assert_eq!(review, vec![8, 9]);
+                let key = kyde_config::agents::pr_key(&dir, 7);
+                assert_eq!(k.agents.cfg.pr_acted[&key].reviewed_head, head);
+            })
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&wts);
+    }
+
+    /// Perf guard (CLAUDE.md "Performance regression tests"): the bulk PR button's count is
+    /// worked out on every frame, on every tab — over many projects, each with a full list
+    /// of PRs and many worktrees, it must stay cheap.
+    #[cfg(feature = "terminal")]
+    #[gpui::test]
+    fn perf_bulk_count_every_frame(cx: &mut TestAppContext) {
+        use kyde_git::github::{PrActivity, PullRequest};
+        let (handle, dir) = boot(cx);
+        handle
+            .update(cx, |k, _w, _cx| {
+                let pr = |number: u64| PrActivity {
+                    pr: PullRequest {
+                        number,
+                        title: "t".into(),
+                        url: String::new(),
+                        author: "a".into(),
+                        head: format!("h{number}"),
+                        draft: false,
+                    },
+                    mine: number.is_multiple_of(2),
+                    asked: !number.is_multiple_of(2),
+                    head_oid: format!("o{number}"),
+                    unresolved: 2,
+                    feedback_at: "2026-12-01T10:00:00Z".into(),
+                };
+                k.agents.cfg.spaces = (0..20)
+                    .map(|s| {
+                        let path = dir.join(format!("p{s}"));
+                        kyde_config::agents::Space {
+                            worktrees: (0..30).map(|w| path.join(format!("w{w}"))).collect(),
+                            path,
+                            ..Default::default()
+                        }
+                    })
+                    .collect();
+                for s in &k.agents.cfg.spaces {
+                    k.agents.git_spaces.insert(s.path.clone());
+                    // Three searches' worth, each capped.
+                    k.agents
+                        .pr_activity
+                        .insert(s.path.clone(), (0..90).map(pr).collect());
+                }
+                let t = std::time::Instant::now();
+                let mut n = 0;
+                // A second's worth of frames.
+                for _ in 0..120 {
+                    n += k.agents_bulk_count();
+                }
+                let dt = t.elapsed();
+                assert_eq!(n, 120 * 20 * 90);
+                assert!(
+                    dt.as_secs_f32() < 2.0,
+                    "120 frames' bulk counts took {dt:?}"
                 );
             })
             .unwrap();
