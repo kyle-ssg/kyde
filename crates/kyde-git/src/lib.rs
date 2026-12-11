@@ -966,6 +966,13 @@ impl Repo {
         )
     }
 
+    /// Whether HEAD holds `commit`: it's checked out, or one of HEAD's ancestors. `false`
+    /// when it isn't in this repository at all (never fetched).
+    pub fn has_commit(&self, commit: &str) -> bool {
+        valid_ref(commit)
+            .is_ok_and(|c| git(&self.root, &["merge-base", "--is-ancestor", c, "HEAD"]).is_ok())
+    }
+
     /// How many commits HEAD has that `commit` doesn't — `0` when everything on this branch
     /// is in it (HEAD is `commit` or one of its ancestors). `None` when `commit` isn't in
     /// this repository (never fetched): it can't be told then.
