@@ -45,6 +45,13 @@ See [RELEASING.md](RELEASING.md) for how releases are cut.
 * use the system command shell when opening the embedded terminal on Windows
 * **linux:** the AppImage starts on glibc 2.35 and newer (Ubuntu 22.04, Debian 12, Linux Mint 21), not only on 2.39+
 
+## [2.27.0](https://github.com/kyle-ssg/kyde/compare/kyde-v2.26.0...kyde-v2.27.0) (2026-12-11)
+
+
+### Features
+
+* **agents:** the bulk PR button sits outside the tabs, its window grouped by project ([#308](https://github.com/kyle-ssg/kyde/issues/308)) ([bb26ee6](https://github.com/kyle-ssg/kyde/commit/bb26ee603c816c806160c8afbdc894728d279137))
+
 ## [2.26.0](https://github.com/kyle-ssg/kyde/compare/kyde-v2.25.5...kyde-v2.26.0) (2026-12-10)
 
 
