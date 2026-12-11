@@ -4526,10 +4526,17 @@ impl Kyde {
                 .background_executor()
                 .spawn(async move { kyde_git::github::pr_activity(&dir) })
                 .await;
-            if let Ok(list) = r {
-                this.update(cx, |this, cx| this.agents_set_pr_activity(space, list, cx))
-                    .ok();
-            }
+            this.update(cx, |this, cx| match r {
+                Ok(list) => this.agents_set_pr_activity(space, list, cx),
+                Err(_) =>
+                {
+                    #[cfg(feature = "terminal")]
+                    if this.agents.bulk_checking.remove(&space) {
+                        cx.notify();
+                    }
+                }
+            })
+            .ok();
         })
         .detach();
     }
@@ -4561,6 +4568,11 @@ impl Kyde {
             }
         }
         self.agents.pr_activity.insert(space.clone(), list);
+        // Read again for the bulk window: it shows what came back (unticked rows stay so).
+        #[cfg(feature = "terminal")]
+        if self.agents.bulk_checking.remove(&space) && self.bulk_prs_win.is_some() {
+            self.agents.bulk = self.agents_bulk_targets();
+        }
         #[cfg(feature = "terminal")]
         self.agents_recover_acted(space, cx);
         cx.notify();
@@ -4639,15 +4651,44 @@ impl Kyde {
         .detach();
     }
 
+    /// The bulk button's click: ask GitHub again about every project's PRs (the count can be
+    /// minutes old — they're read at most every `PR_ACTIVITY_EVERY`), the Pull Requests lists
+    /// with them, quietly. The window, open meanwhile, takes each project's as it lands.
+    #[cfg(feature = "terminal")]
+    pub(crate) fn agents_bulk_reread(&mut self, cx: &mut Context<Self>) {
+        let spaces: Vec<PathBuf> = self
+            .agents
+            .cfg
+            .spaces
+            .iter()
+            .map(|s| s.path.clone())
+            .filter(|p| self.agents.git_spaces.contains(p) && self.agents_in_scope(p))
+            .collect();
+        self.agents.bulk_checking.extend(spaces);
+        self.agents.pr_activity_at.clear();
+        // No `gh` from a test run: tests hand `agents_set_pr_activity` what it would find.
+        if cfg!(test) {
+            return;
+        }
+        self.agents_refresh_gh(SideTab::Prs, true, cx);
+    }
+
     /// The bulk button: a window listing every PR worth an agent, all ticked — the list as
-    /// it stands now, so it holds still while you untick.
+    /// it stands now, so it holds still while you untick (but for a re-read the click asked
+    /// for, `agents_bulk_reread`).
     #[cfg(feature = "terminal")]
     pub(crate) fn agents_bulk_open(&mut self, cx: &mut Context<Self>) {
         self.agents.bulk = self.agents_bulk_targets();
         self.agents.bulk_skip.clear();
         self.agents.bulk_folded.clear();
-        let rows = self.agents.bulk.review.len() + self.agents.bulk.comments.len();
-        let projects = self.agents.bulk.projects(&self.agents.cfg.spaces).len();
+        // Room for a couple at least: a re-read can bring some to an empty window.
+        let rows = (self.agents.bulk.review.len() + self.agents.bulk.comments.len()).max(2);
+        let projects = self
+            .agents
+            .bulk
+            .projects(&self.agents.cfg.spaces)
+            .len()
+            .max(1);
         #[allow(clippy::cast_precision_loss)]
         let h = (230.0 + rows as f32 * 46.0 + projects as f32 * 32.0).min(560.0);
         self.open_modal_window(ModalKind::BulkPrs, "Pull Requests", 560.0, h, cx);
@@ -4967,6 +5008,7 @@ impl Kyde {
             )
         };
         let picked = review.len() + comments.len();
+        let (checking, rows_empty) = (!self.agents.bulk_checking.is_empty(), rows.is_empty());
         div()
             .size_full()
             .flex()
@@ -4994,15 +5036,29 @@ impl Kyde {
                     .flex_col()
                     .gap_0p5()
                     .when(rows.is_empty(), |d| {
-                        d.child(
-                            div()
-                                .text_color(t.line_number)
-                                .child("Nothing to review or act on."),
-                        )
+                        d.child(div().text_color(t.line_number).child(if checking {
+                            "Checking GitHub…"
+                        } else {
+                            "Nothing to review or act on."
+                        }))
                     })
                     .children(rows),
             )
-            .child(ui::modal_footer().child(cancel).child(go))
+            .child(
+                ui::modal_footer()
+                    .items_center()
+                    .when(checking && !rows_empty, |d| {
+                        d.child(
+                            div()
+                                .flex_1()
+                                .text_size(px(fs - 1.0))
+                                .text_color(t.line_number)
+                                .child("Checking GitHub for anything newer…"),
+                        )
+                    })
+                    .child(cancel)
+                    .child(go),
+            )
             .into_any_element()
     }
 
@@ -6701,7 +6757,7 @@ impl Kyde {
                 6.0 + 14.0 + count.as_ref().map_or(0.0, |c| 4.0 + text_w(c, fs - 1.0)) + 6.0 + 2.0;
             let tip = if n == 0 {
                 "Pull requests: nothing new for an agent on the ones you're the author, a \
-                 reviewer or an assignee of"
+                 reviewer or an assignee of — click to check again"
                     .to_string()
             } else {
                 format!(
@@ -6730,22 +6786,22 @@ impl Kyde {
                         .path("icons/list-checks.svg")
                         .size(px(14.0))
                         .text_color(tint)
-                        .when(n > 0, |s| {
-                            s.group_hover("agents-bulk", |s| s.text_color(t.text))
-                        }),
+                        .group_hover("agents-bulk", |s| s.text_color(t.text)),
                 )
                 .children(count.map(SharedString::from))
-                .when(n > 0, |d| {
-                    d.cursor_pointer()
-                        .hover({
-                            let over = chrome::side_hover(cx);
-                            move |d| d.bg(over).text_color(t.text)
-                        })
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _e, _w, cx| this.agents_bulk_open(cx)),
-                        )
-                });
+                .cursor_pointer()
+                .hover({
+                    let over = chrome::side_hover(cx);
+                    move |d| d.bg(over).text_color(t.text)
+                })
+                // Asks GitHub again — what's shown can be minutes old.
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _e, _w, cx| {
+                        this.agents_bulk_reread(cx);
+                        this.agents_bulk_open(cx);
+                    }),
+                );
             (Some(el.into_any_element()), w)
         };
         #[cfg(not(feature = "terminal"))]
