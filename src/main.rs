@@ -1612,6 +1612,10 @@ struct AgentsView {
     /// Its projects folded shut.
     #[cfg(feature = "terminal")]
     bulk_folded: std::collections::HashSet<PathBuf>,
+    /// The projects whose PRs the bulk button asked GitHub about again, not back yet: the
+    /// window says it's checking, and takes the fresh list as each lands.
+    #[cfg(feature = "terminal")]
+    bulk_checking: std::collections::HashSet<PathBuf>,
     /// A main sync is in flight / when the last one finished (throttle).
     main_syncing: bool,
     main_synced_at: Option<std::time::Instant>,
@@ -2216,6 +2220,8 @@ impl AgentsView {
             bulk_skip: std::collections::HashSet::new(),
             #[cfg(feature = "terminal")]
             bulk_folded: std::collections::HashSet::new(),
+            #[cfg(feature = "terminal")]
+            bulk_checking: std::collections::HashSet::new(),
             main_syncing: false,
             main_synced_at: None,
             sidebar_w: 330.0,
@@ -8823,6 +8829,18 @@ mod gpui_smoke_tests {
                 assert_eq!(
                     (numbers(&b.review), numbers(&b.comments)),
                     (vec![1, 4], vec![5])
+                );
+                // The click asked GitHub again: the open window takes what comes back,
+                // #1 still unticked.
+                assert!(k.agents.bulk_checking.contains(&dir), "the click re-reads");
+                let mut list = k.agents.pr_activity[&dir].clone();
+                list.push(pr(9, false, true, "o9", 0, ""));
+                k.agents_set_pr_activity(dir.clone(), list, cx);
+                assert!(k.agents.bulk_checking.is_empty());
+                let (review, comments) = k.agents_bulk_ticked();
+                assert_eq!(
+                    (numbers(&review), numbers(&comments)),
+                    (vec![4, 9], vec![5])
                 );
             })
             .unwrap();
