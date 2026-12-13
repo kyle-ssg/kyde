@@ -274,6 +274,7 @@ impl Kyde {
             scrollback_win: None,
             cleanup_win: None,
             close_tabs_win: None,
+            own_use_win: None,
             settings_win: None,
             settings_section: SettingsSection::Appearance,
             settings_theme: ui::SelectState::new(cx),
@@ -347,6 +348,7 @@ impl Kyde {
             }
         }
         me.check_for_update(cx);
+        me.agents_read_own_use_soon(cx);
         me
     }
 

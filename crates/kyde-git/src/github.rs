@@ -393,6 +393,182 @@ fn pr_activity_once(dir: &Path, watched: &[u64]) -> Result<PrActivityRead> {
     parse_pr_activity(&raw)
 }
 
+/// Pull request `number` in `dir`'s GitHub repo as one someone asked you to review outside
+/// GitHub ([`PrActivity`] with `asked`) — `None` once it's closed or merged, or when it's your
+/// own. One GraphQL call.
+pub fn asked_pr(dir: &Path, number: u64) -> Result<Option<PrActivity>> {
+    const QUERY: &str = "query($owner:String!,$repo:String!,$n:Int!){viewer{login} \
+        repository(owner:$owner,name:$repo){pullRequest(number:$n){number title url isDraft \
+        state headRefName headRefOid author{login}}}}";
+    const JQ: &str = ".data as $d | $d.repository.pullRequest | select(.state == \"OPEN\" and \
+        .author.login != $d.viewer.login) | {number, title, url, draft: .isDraft, head: \
+        .headRefName, oid: .headRefOid, author: (.author.login // \"\"), mine: false, asked: true}";
+    let raw = gh(
+        dir,
+        &[
+            "api",
+            "graphql",
+            // `-F` (not `-f`) so gh fills `{owner}` / `{repo}` in, and `n` goes as a number.
+            "-F",
+            "owner={owner}",
+            "-F",
+            "repo={repo}",
+            "-F",
+            &format!("n={number}"),
+            "-f",
+            &format!("query={QUERY}"),
+            "--jq",
+            JQ,
+        ],
+    )?;
+    Ok(parse_pr_activity(&raw)?.0.into_iter().next())
+}
+
+/// Note a small fix you pushed to pull request `number` (`dir`'s repo): a review comment
+/// saying `body` on `line` of `path` at the branch's latest commit, resolved at once — the
+/// author sees what changed, and nothing waits on them. Run it after pushing. Runs `gh`.
+pub fn note_fixed(dir: &Path, number: u64, path: &str, line: u64, body: &str) -> Result<()> {
+    const THREADS: &str = "query($owner:String!,$repo:String!,$n:Int!){repository(owner:$owner,\
+        name:$repo){pullRequest(number:$n){reviewThreads(last:100){nodes{id \
+        comments(first:1){nodes{id}}}}}}}";
+    const RESOLVE: &str =
+        "mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{isResolved}}}";
+    let n = number.to_string();
+    let head = gh(
+        dir,
+        &[
+            "pr",
+            "view",
+            &n,
+            "--json",
+            "headRefOid",
+            "--jq",
+            ".headRefOid",
+        ],
+    )?;
+    let comment = gh(
+        dir,
+        &[
+            "api",
+            &format!("repos/{{owner}}/{{repo}}/pulls/{n}/comments"),
+            "-f",
+            &format!("body={body}"),
+            "-f",
+            &format!("commit_id={}", head.trim()),
+            "-f",
+            &format!("path={path}"),
+            "-F",
+            &format!("line={line}"),
+            "-f",
+            "side=RIGHT",
+            "--jq",
+            ".node_id",
+        ],
+    )?;
+    let pick = format!(
+        ".data.repository.pullRequest.reviewThreads.nodes[] | \
+         select(.comments.nodes[0].id == \"{}\") | .id",
+        comment.trim()
+    );
+    let thread = gh(
+        dir,
+        &[
+            "api",
+            "graphql",
+            "-F",
+            "owner={owner}",
+            "-F",
+            "repo={repo}",
+            "-F",
+            &format!("n={n}"),
+            "-f",
+            &format!("query={THREADS}"),
+            "--jq",
+            &pick,
+        ],
+    )?;
+    let thread = thread.trim();
+    if thread.is_empty() {
+        return Err(GitError::Command {
+            command: "gh api graphql reviewThreads".into(),
+            stderr: format!("the comment was posted, but its thread wasn't found on #{n}"),
+        });
+    }
+    gh(
+        dir,
+        &[
+            "api",
+            "graphql",
+            "-f",
+            &format!("query={RESOLVE}"),
+            "-f",
+            &format!("id={thread}"),
+        ],
+    )
+    .map(|_| ())
+}
+
+/// A pull request link's repository (`owner/repo`, lowercase) and number. Anything after the
+/// number — `/files`, a query, a `#` — is ignored.
+///
+/// ```
+/// use kyde_git::github::parse_pr_url;
+/// let pr = parse_pr_url("https://github.com/Kyle-SSG/kyde/pull/12/files");
+/// assert_eq!(pr, Some(("kyle-ssg/kyde".to_string(), 12)));
+/// assert_eq!(parse_pr_url("https://github.com/o/r/issues/12"), None);
+/// ```
+#[must_use]
+pub fn parse_pr_url(url: &str) -> Option<(String, u64)> {
+    let rest = url.trim().strip_prefix("https://")?;
+    let rest = rest
+        .strip_prefix("www.")
+        .unwrap_or(rest)
+        .strip_prefix("github.com/")?;
+    let mut parts = rest.split('/');
+    let (owner, repo, kind) = (parts.next()?, parts.next()?, parts.next()?);
+    let digits: String = parts
+        .next()?
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    let number = digits.parse().ok()?;
+    (kind == "pull" && !owner.is_empty() && !repo.is_empty())
+        .then(|| (format!("{owner}/{repo}").to_lowercase(), number))
+}
+
+/// The GitHub repository (`owner/repo`, lowercase) a git remote's URL points at — HTTPS, SSH
+/// or `scp`-style — or `None` for one elsewhere.
+///
+/// ```
+/// use kyde_git::github::remote_slug;
+/// assert_eq!(remote_slug("git@github.com:Kyle-SSG/kyde.git").as_deref(), Some("kyle-ssg/kyde"));
+/// assert_eq!(remote_slug("https://github.com/o/r").as_deref(), Some("o/r"));
+/// assert_eq!(remote_slug("ssh://git@github.com/o/r.git/").as_deref(), Some("o/r"));
+/// assert_eq!(remote_slug("https://gitlab.com/o/r.git"), None);
+/// ```
+#[must_use]
+pub fn remote_slug(url: &str) -> Option<String> {
+    let (_, rest) = url.trim().split_once("github.com")?;
+    let rest = rest.trim_start_matches([':', '/']).trim_end_matches('/');
+    let mut parts = rest.trim_end_matches(".git").splitn(2, '/');
+    let (owner, repo) = (parts.next()?, parts.next()?);
+    (!owner.is_empty() && !repo.is_empty() && !repo.contains('/'))
+        .then(|| format!("{owner}/{repo}").to_lowercase())
+}
+
+/// The GitHub repositories `dir`'s git remotes point at ([`remote_slug`]). Runs git.
+#[must_use]
+pub fn repo_slugs(dir: &Path) -> Vec<String> {
+    let mut slugs: Vec<String> = crate::git(dir, &["remote", "-v"])
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| remote_slug(l.split_whitespace().nth(1)?))
+        .collect();
+    slugs.sort();
+    slugs.dedup();
+    slugs
+}
+
 /// Parse [`pr_activity`]'s output: one JSON object per line.
 ///
 /// ```

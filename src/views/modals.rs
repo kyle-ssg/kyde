@@ -457,6 +457,7 @@ impl Kyde {
             ModalKind::Cleanup => &mut self.cleanup_win,
             ModalKind::CloseTabs => &mut self.close_tabs_win,
             ModalKind::Scrollback => &mut self.scrollback_win,
+            ModalKind::OwnUse => &mut self.own_use_win,
         }
     }
 
@@ -579,7 +580,8 @@ impl Kyde {
             | ModalKind::LocalHistory
             | ModalKind::Changelog
             | ModalKind::Cleanup
-            | ModalKind::Scrollback => {}
+            | ModalKind::Scrollback
+            | ModalKind::OwnUse => {}
         }
     }
 

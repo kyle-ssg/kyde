@@ -13,11 +13,14 @@ use std::path::Path;
 use std::time::Duration;
 use std::time::Instant;
 
+#[cfg(feature = "terminal")]
+mod asked;
 mod ci;
 #[cfg(feature = "terminal")]
 mod context;
 #[cfg(feature = "terminal")]
 mod find;
+mod own_use;
 #[cfg(feature = "terminal")]
 mod quick_actions;
 
@@ -1797,7 +1800,7 @@ impl Kyde {
         pr: &kyde_git::github::PullRequest,
         base: &str,
     ) -> String {
-        kyde_config::agents::fill(
+        self.agents.cfg.review_text(
             template,
             &[
                 ("number", &pr.number.to_string()),
@@ -3651,6 +3654,7 @@ impl Kyde {
         }
         if ticks.is_multiple_of(SWEEP_EVERY_TICKS) {
             self.agents_sweep(false, cx);
+            self.agents_read_own_use(cx);
         }
         true
     }
@@ -4782,15 +4786,22 @@ impl Kyde {
             .pr_activity_at
             .insert(space.clone(), Instant::now());
         let watched = self.agents_watched_prs(&space);
+        let asked = self.agents_asked_in(&space);
         cx.spawn(async move |this, cx| {
             let dir = space.clone();
             let r = cx
                 .background_executor()
-                .spawn(async move { kyde_git::github::pr_activity(&dir, &watched) })
+                .spawn(async move {
+                    kyde_git::github::pr_activity(&dir, &watched).and_then(|(list, gone)| {
+                        crate::agents::with_asked(&dir, list, &asked)
+                            .map(|(list, closed)| (list, gone, closed))
+                    })
+                })
                 .await;
             this.update(cx, |this, cx| match r {
-                Ok((list, gone)) => {
+                Ok((list, gone, closed)) => {
                     this.agents_drop_prs(&space, &gone, cx);
+                    this.agents_forget_asked(&space, &closed, cx);
                     this.agents_set_pr_activity(space, list, cx);
                 }
                 Err(_) =>
@@ -4858,6 +4869,32 @@ impl Kyde {
         self.agents
             .feedback
             .retain(|_, f| f.space != space || !numbers.contains(&f.pr.number));
+    }
+
+    /// The pull requests in `space` you were asked to review outside GitHub (their numbers).
+    fn agents_asked_in(&self, space: &Path) -> Vec<u64> {
+        let prefix = format!("{}#", space.display());
+        self.agents
+            .cfg
+            .asked
+            .keys()
+            .filter_map(|k| k.strip_prefix(&prefix)?.parse().ok())
+            .collect()
+    }
+
+    /// Forget the pull requests in `space` you were asked to review outside GitHub that are
+    /// `closed` now.
+    fn agents_forget_asked(&mut self, space: &Path, closed: &[u64], cx: &mut Context<Self>) {
+        let before = self.agents.cfg.asked.len();
+        for &n in closed {
+            self.agents
+                .cfg
+                .asked
+                .remove(&kyde_config::agents::pr_key(space, n));
+        }
+        if self.agents.cfg.asked.len() != before {
+            self.agents_save(cx);
+        }
     }
 
     /// `space`'s open PRs as they stand for you are in: keep them, and drop all Kyde holds
@@ -5282,6 +5319,14 @@ impl Kyde {
                     let mut line = format!("{} · {}", pr.author, pr.head);
                     if pr.draft {
                         line.push_str(" · draft");
+                    }
+                    let asked = self
+                        .agents
+                        .cfg
+                        .asked
+                        .get(&kyde_config::agents::pr_key(&space, pr.number));
+                    if let Some(asked) = asked.filter(|a| !a.from.is_empty()) {
+                        line.push_str(&format!(" · asked by {}", asked.from));
                     }
                     if acted.is_some_and(|p| !p.reviewed_head.is_empty()) {
                         line.push_str(" · new commits since its last review");
@@ -5911,6 +5956,7 @@ impl Kyde {
             let pinned = self.agents.cfg.pinned.contains(wt);
             for t in &g.tabs {
                 let ask = rules.ai_done
+                    && self.agents.cfg.own_calls
                     && !pinned
                     && budget > 0
                     && t.agent
@@ -7624,6 +7670,7 @@ impl Kyde {
                     );
                 d.child(div().flex_none().px_1p5().py_1p5().child(add))
             })
+            .child(self.render_agents_own_use(cx))
             .children(note)
             .into_any_element()
     }

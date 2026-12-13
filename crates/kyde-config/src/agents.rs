@@ -185,6 +185,11 @@ pub struct AgentsCfg {
     /// working / done) and session to Kyde.
     #[serde(default = "yes")]
     pub claude_hooks: bool,
+    /// Kyde may run Claude by itself (`claude -p` on Haiku, on your Claude login): the AI
+    /// "is this tab done?" check and the quick-action pick. Off, it never does
+    /// (`kyde_config::claude_usage` meters it when on).
+    #[serde(default = "yes")]
+    pub own_calls: bool,
     /// Play a sound when an agent finishes or needs input while you're elsewhere.
     #[serde(default = "yes")]
     pub sound: bool,
@@ -227,6 +232,26 @@ pub struct AgentsCfg {
     /// get actioned, without asking. Off: they wait in the window, as the rest do.
     #[serde(default = "yes")]
     pub pr_follow: bool,
+    /// Pull requests someone asked you to review outside GitHub (a DM a plugin read and
+    /// handed to Kyde, `kyde pr review <url>`), keyed by [`pr_key`]: the bulk button offers each
+    /// as it does one GitHub asked you to review, until it's closed.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub asked: std::collections::BTreeMap<String, Asked>,
+    /// A review fixes the small issues it finds itself — pushes them and notes each on its
+    /// line in a resolved comment ([`FIXES`]); anything bigger stays in its review.
+    #[serde(default)]
+    pub review_fixes: bool,
+}
+
+/// Who asked you, outside GitHub, to review a pull request.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Debug, Default)]
+pub struct Asked {
+    /// Their name where they asked ("" when not known).
+    #[serde(default)]
+    pub from: String,
+    /// The link they sent.
+    #[serde(default)]
+    pub url: String,
 }
 
 /// What was last handed to an agent on one pull request.
@@ -264,9 +289,21 @@ without asking me what to do. Read the issue and its discussion with `gh issue v
 is straightforward, implement it, add focused tests and run them. If it's big or unclear, use \
 plan mode and give me an implementation plan to approve before coding.";
 
+/// The review prompts' word on calls that are yours to make, not the reviewer's: it asks with
+/// `AskUserQuestion`, which marks its tab as needing you — how Kyde tells you a PR wants your
+/// judgment.
+macro_rules! judgment {
+    () => {
+        "Some calls are mine, not yours: where the verdict turns on product direction, design, \
+         naming or taste rather than on whether the code is right, ask me with AskUserQuestion \
+         (the call, and the options as you see them) instead of deciding it."
+    };
+}
+
 /// The standard prompt a pull request's review agent starts with: find, then verify, then a
 /// TL;DR of what's outstanding before the detail.
-pub const REVIEW_PROMPT: &str = "Review pull request #{number}: {title} by {author} ({url}). \
+pub const REVIEW_PROMPT: &str = concat!(
+    "Review pull request #{number}: {title} by {author} ({url}). \
 You're in a worktree on its branch ({branch}, into {base}). Read the description and \
 discussion with `gh pr view {number} --comments`, the change with `gh pr diff {number}`, and \
 the repo's own rules where it has them (CLAUDE.md, AGENTS.md, REVIEW.md or review.md). First \
@@ -275,11 +312,23 @@ changes that stray from what the PR says it does or from those rules. Then verif
 against the code (trace the callers, check the tests) and drop any that isn't real or doesn't \
 matter; skip style and nitpicks. Start your answer with a TL;DR: the verdict (approve, approve \
 with nits, or request changes) and each outstanding issue in one line. Then the detail for \
-each: file:line, why it matters, and how sure you are. Don't push, comment on GitHub, or change \
-code unless I ask.";
+each: file:line, why it matters, and how sure you are. ",
+    judgment!(),
+    " Don't push, comment on GitHub, or change code unless I ask."
+);
+
+/// Added to a review's prompt when reviews fix small issues ([`AgentsCfg::review_fixes`]) —
+/// the exception to its "don't push or comment"; `{number}` is filled in with the rest.
+pub const FIXES: &str = "One exception to that: fix the small issues yourself — a typo, an \
+obvious off-by-one, a missing check, a failing lint — each a few lines and clearly right. Commit \
+each fix on its own and push it to this branch, then note it on the line you changed with \
+`\"$KYDE_BIN\" pr fixed {number} <file>:<line> \"<what you changed and why>\"` (it leaves a \
+review comment there and resolves it). Don't fix anything bigger, or anything that's a judgment \
+call: leave those in your review for the author.";
 
 /// The standard prompt for reviewing a pull request again.
-pub const REREVIEW_PROMPT: &str = "Re-review pull request #{number}: {title} by {author} \
+pub const REREVIEW_PROMPT: &str = concat!(
+    "Re-review pull request #{number}: {title} by {author} \
 ({url}). You reviewed it before and the worktree now has its latest commits. Read `gh pr view \
 {number} --comments`, `gh pr diff {number}`, and the repo's own rules where it has them \
 (CLAUDE.md, AGENTS.md, REVIEW.md or review.md). Focus on what changed since your last review: \
@@ -287,7 +336,10 @@ whether each earlier finding was addressed, and whether the new code brings bugs
 break existing behaviour or production, security risks, or drift from what the PR says it does \
 or from those rules. Verify each candidate against the code before you report it; skip style \
 and nitpicks. Start with a TL;DR: the verdict and each issue still outstanding in one line. \
-Then the detail, with file:line. Don't push, comment on GitHub, or change code unless I ask.";
+Then the detail, with file:line. ",
+    judgment!(),
+    " Don't push, comment on GitHub, or change code unless I ask."
+);
 
 /// `template` with each `{key}` replaced by its value (unknown placeholders are left as is).
 ///
@@ -407,6 +459,7 @@ impl Default for AgentsCfg {
             tabs: std::collections::BTreeMap::new(),
             pinned: std::collections::BTreeSet::new(),
             claude_hooks: true,
+            own_calls: true,
             sound: true,
             dock_alerts: true,
             sort_attention: false,
@@ -419,6 +472,8 @@ impl Default for AgentsCfg {
             rereview_prompt: String::new(),
             pr_acted: std::collections::BTreeMap::new(),
             pr_follow: true,
+            asked: std::collections::BTreeMap::new(),
+            review_fixes: false,
         }
     }
 }
@@ -491,6 +546,27 @@ impl AgentsCfg {
     #[must_use]
     pub fn review_prompt(&self) -> &str {
         or_default(&self.review_prompt, REVIEW_PROMPT)
+    }
+
+    /// A review's prompt: `template` (a review or re-review one) with `values` filled in, and
+    /// — when [`Self::review_fixes`] is on, whatever the template — told to fix small issues
+    /// itself ([`FIXES`]).
+    ///
+    /// ```
+    /// use kyde_config::agents::AgentsCfg;
+    /// let mut cfg = AgentsCfg::default();
+    /// assert_eq!(cfg.review_text("Review #{number}.", &[("number", "7")]), "Review #7.");
+    /// cfg.review_fixes = true;
+    /// let p = cfg.review_text("Review #{number}.", &[("number", "7")]);
+    /// assert!(p.starts_with("Review #7. ") && p.contains("pr fixed 7 <file>:<line>"));
+    /// ```
+    #[must_use]
+    pub fn review_text(&self, template: &str, values: &[(&str, &str)]) -> String {
+        if self.review_fixes {
+            fill(&format!("{template} {FIXES}"), values)
+        } else {
+            fill(template, values)
+        }
     }
 
     /// The re-review prompt template in use (yours, else [`REREVIEW_PROMPT`]).
@@ -717,7 +793,7 @@ pub fn make_agents_dir() -> std::io::Result<PathBuf> {
 
 /// `dir` (created with its parents if missing) readable, writable and enterable by its owner
 /// only.
-fn private_dir(dir: &Path) -> std::io::Result<()> {
+pub(crate) fn private_dir(dir: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
     #[cfg(unix)]
     {

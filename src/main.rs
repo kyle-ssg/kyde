@@ -19,6 +19,10 @@ mod agent_host;
 mod agents;
 mod app;
 mod divider;
+#[cfg(all(feature = "terminal", unix))]
+mod plugin_host;
+#[cfg(all(feature = "terminal", unix))]
+mod pr_cli;
 // Always compiled (so its unit tests run in any feature set), but only *used* behind the
 // `terminal` feature — allow dead code when that's off.
 #[cfg_attr(not(feature = "terminal"), allow(dead_code))]
@@ -1662,6 +1666,25 @@ struct AgentsView {
     contexts_loaded: bool,
     /// The CI tab: each project's GitHub Actions runs and the selected one's jobs + log.
     ci: CiView,
+    /// Kyde's own Claude calls this week, for the sidebar's monitor and its window.
+    own_use: OwnUse,
+}
+
+/// Kyde's own Claude calls this week — the `claude -p` runs it makes with no prompt of yours
+/// behind them — as the sidebar's monitor and its window show them (`views/agents/own_use.rs`).
+#[derive(Default)]
+struct OwnUse {
+    /// The week's calls, summed up from their record.
+    summary: kyde_config::claude_usage::Summary,
+    /// Everything Claude Code spent on this Mac this week, at list prices: `None` until read —
+    /// it's read only while Kyde's own calls cost something this week.
+    all_usd: Option<f64>,
+    /// The transcript reader, kept so each read takes only what's new; out while one runs.
+    spend: Option<kyde_config::claude_usage::Spend>,
+    /// A read is under way.
+    reading: bool,
+    /// Read at least once.
+    loaded: bool,
 }
 
 /// The Agents sidebar's CI tab (see `views/agents/ci.rs`). The selected run is the shared
@@ -2028,6 +2051,7 @@ struct AiCheck {
 impl AgentsView {
     fn new(cx: &mut Context<Kyde>) -> Self {
         let cfg = kyde_config::agents::AgentsCfg::load();
+        agents::set_own_calls(cfg.own_calls);
         let default_cmd_input = cx.new(|cx| {
             let mut e = CodeEditor::single_line(cx, kyde_config::agents::DEFAULT_COMMAND);
             e.set_content(cfg.command.clone(), Lang::PlainText, cx);
@@ -2254,6 +2278,7 @@ impl AgentsView {
             autostarted: false,
             contexts_loaded: false,
             ci: CiView::new(),
+            own_use: OwnUse::default(),
         }
     }
 }
@@ -2912,6 +2937,8 @@ struct Kyde {
     cleanup_win: Option<gpui::WindowHandle<ModalWindow>>,
     /// Agents view: the "Close tab?" confirmation window.
     close_tabs_win: Option<gpui::WindowHandle<ModalWindow>>,
+    /// Agents view: the monitor of Kyde's own Claude calls.
+    own_use_win: Option<gpui::WindowHandle<ModalWindow>>,
     /// "What's New" changelog — a native modal window mirroring GitHub Releases (issue #71).
     changelog_win: Option<gpui::WindowHandle<ModalWindow>>,
     /// Its state: the fetched release list, the selected row, and the markdown pane.
@@ -3079,6 +3106,8 @@ enum ModalKind {
     /// An agent tab's scrollback in an editor (search it, copy from it).
     #[cfg_attr(not(feature = "terminal"), allow(dead_code))]
     Scrollback,
+    /// Agents view: Kyde's own Claude calls this week — what they take of it, and the switch.
+    OwnUse,
 }
 
 /// Changelog-window state (issue #71): the GitHub release list, which one is showing, and
@@ -3332,6 +3361,7 @@ impl Render for ModalWindow {
             ModalKind::Cleanup => k.render_cleanup_body(kcx),
             ModalKind::CloseTabs => k.render_close_tabs_body(kcx),
             ModalKind::Scrollback => k.render_scrollback_body(kcx),
+            ModalKind::OwnUse => k.render_own_use_body(kcx),
         });
         // ⌘F over a pane here: the body floats the find bar over its panes (`find_bar`).
         let host = FindHost::Modal(kind);
@@ -3930,6 +3960,7 @@ impl gpui::AssetSource for Assets {
             "icons/terminal.svg" => include_bytes!("../assets/icons/terminal.svg"),
             // Agents view (rail icon, add-space, clean-up-idle-tabs).
             "icons/bot.svg" => include_bytes!("../assets/icons/bot.svg"),
+            "icons/gauge.svg" => include_bytes!("../assets/icons/gauge.svg"),
             "icons/eraser.svg" => include_bytes!("../assets/icons/eraser.svg"),
             "icons/list-checks.svg" => include_bytes!("../assets/icons/list-checks.svg"),
             // Its window's rows: a review to start / comments to action.
@@ -4596,11 +4627,12 @@ fn apply_shot(view: &mut Kyde, name: &str, window: &mut Window, cx: &mut Context
         // with a row unticked, the last folded. `agents-watch-menu` (manual, validation): the
         // same projects, the first watched, its `…` menu open. `agents-watching` (manual,
         // validation): the Pull Requests screen with the second project watched and three PRs
-        // handed over to be watched.
+        // handed over to be watched. `agents-own-use` (manual, validation): the window of Kyde's
+        // own Claude calls open, from the record in KYDE_AGENTS_DIR.
         #[cfg(feature = "terminal")]
         "agents" | "agents-background" | "agents-code" | "agents-groups" | "agents-add"
         | "agents-model" | "agents-actions" | "agents-bulk" | "agents-watch-menu"
-        | "agents-watching" => {
+        | "agents-watching" | "agents-own-use" => {
             // Real paths, as git lists them (a symlinked fixture dir would show twice).
             let real = |p: PathBuf| p.canonicalize().unwrap_or(p);
             let root = std::env::var("KYDE_SHOT_REPO")
@@ -4765,6 +4797,9 @@ fn apply_shot(view: &mut Kyde, name: &str, window: &mut Window, cx: &mut Context
                 view.agents.sub_shown = std::env::var("KYDE_SHOT_SUB").ok();
                 view.agents_select(there.clone(), cx);
             }
+            if name == "agents-own-use" {
+                view.agents_open_own_use(cx);
+            }
             if matches!(
                 name,
                 "agents-bulk" | "agents-watch-menu" | "agents-watching"
@@ -4886,6 +4921,14 @@ fn apply_shot(view: &mut Kyde, name: &str, window: &mut Window, cx: &mut Context
                         view.agents_bulk_open(cx);
                     }
                     _ => {
+                        // One a colleague asked for in a Slack DM (a plugin handed it over).
+                        view.agents.cfg.asked.insert(
+                            kyde_config::agents::pr_key(&first, 308),
+                            kyde_config::agents::Asked {
+                                from: "ana on Slack".into(),
+                                url: String::new(),
+                            },
+                        );
                         view.agents_bulk_open(cx);
                         view.agents.bulk_skip.insert((false, first, 308));
                         if let Some(last) = view.agents.cfg.spaces.last() {
@@ -5089,6 +5132,14 @@ fn main() {
         {
             std::process::exit(agent_cli::run(args.get(2..).unwrap_or_default()));
         }
+        // `kyde pr review|fixed …`: pull requests from plugins and review agents.
+        if args.get(1).map(String::as_str) == Some("pr")
+            && args
+                .get(2)
+                .is_some_and(|c| pr_cli::COMMANDS.contains(&c.as_str()))
+        {
+            std::process::exit(pr_cli::run(args.get(2..).unwrap_or_default()));
+        }
     }
     reexec_with_proper_name();
     set_app_name();
@@ -5275,10 +5326,28 @@ fn main() {
             if let Some((guard, _thread)) = instance::listen(move |req| {
                 let _ = tx.unbounded_send(req);
             }) {
+                // The instance runs the plugins in `~/.kyde/plugins`, and stops them at quit.
+                #[cfg(feature = "terminal")]
+                {
+                    let plugins = plugin_host::Plugins::start();
+                    cx.on_app_quit(move |_| {
+                        plugins.stop();
+                        async {}
+                    })
+                    .detach();
+                }
                 cx.spawn(async move |cx| {
                     let _guard = guard;
                     while let Some(req) = futures::StreamExt::next(&mut rx).await {
                         let ok = window.update(cx, |view, window, cx| {
+                            // A plugin's: it only joins a list — Kyde stays where it is.
+                            if let instance::Request::Review { url, from } = req {
+                                #[cfg(feature = "terminal")]
+                                view.agents_asked(url, from, cx);
+                                #[cfg(not(feature = "terminal"))]
+                                let _ = (url, from);
+                                return;
+                            }
                             if let instance::Request::Open(path) = req {
                                 view.open_folder(path, cx);
                                 window.focus(&view.focus_handle(cx));
