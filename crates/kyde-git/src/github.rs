@@ -270,48 +270,126 @@ struct RawActivity {
     unresolved: usize,
     #[serde(default)]
     feedback_at: String,
+    #[serde(default)]
+    gone: bool,
 }
 
+/// What [`pr_activity`] read: the open pull requests that are yours to deal with, and which
+/// of the watched ones asked about are gone (merged, closed, or no longer there).
+pub type PrActivityRead = (Vec<PrActivity>, Vec<u64>);
+
 /// The open pull requests in `dir`'s GitHub repo that are yours to deal with
-/// ([`PrActivity`]): the ones you opened, and other people's with your review requested or
-/// assigned to you (up to 30 of each) — one GraphQL call, whatever the Pull Requests list is
-/// filtered to.
-pub fn pr_activity(dir: &Path) -> Result<Vec<PrActivity>> {
-    const QUERY: &str = "query($mine:String!,$asked:String!,$assigned:String!){viewer{login} \
-        mine:search(query:$mine,type:ISSUE,first:30){nodes{... on PullRequest{...f \
-        reviewThreads(last:30){nodes{isResolved comments(last:5){nodes{createdAt \
-        author{login}}}}}}}} asked:search(query:$asked,type:ISSUE,first:30){nodes{...f}} \
-        assigned:search(query:$assigned,type:ISSUE,first:30){nodes{...f}}} fragment f on \
-        PullRequest{number title url isDraft headRefName headRefOid author{login}}";
+/// ([`PrActivity`]): the ones you opened, other people's with your review requested or
+/// assigned to you (up to 30 of each), and the `watched` ones by number (another's comes
+/// back neither `mine` nor `asked` unless it is) — one GraphQL call, whatever the Pull
+/// Requests list is filtered to. A watched one no longer open comes back as gone.
+pub fn pr_activity(dir: &Path, watched: &[u64]) -> Result<PrActivityRead> {
+    // A number GitHub can't resolve (the PR deleted, the repo moved) fails the whole call:
+    // it's gone, and the rest are asked about again.
+    let mut watched = watched.to_vec();
+    let mut missing = Vec::new();
+    loop {
+        match pr_activity_once(dir, &watched) {
+            Ok((open, mut gone)) => {
+                gone.extend(missing);
+                return Ok((open, gone));
+            }
+            Err(e) => {
+                let unresolved = match &e {
+                    GitError::Command { stderr, .. } => unresolved_prs(stderr),
+                    _ => Vec::new(),
+                };
+                let before = watched.len();
+                watched.retain(|n| !unresolved.contains(n));
+                // Nothing of ours to leave out: a real failure.
+                if watched.len() == before {
+                    return Err(e);
+                }
+                missing.extend(unresolved);
+            }
+        }
+    }
+}
+
+/// The pull request numbers a GraphQL error says it couldn't resolve.
+///
+/// ```
+/// let e = "gh: Could not resolve to a PullRequest with the number of 99.";
+/// assert_eq!(kyde_git::github::unresolved_prs(e), vec![99]);
+/// ```
+#[must_use]
+pub fn unresolved_prs(stderr: &str) -> Vec<u64> {
+    const SAYS: &str = "Could not resolve to a PullRequest with the number of ";
+    stderr
+        .match_indices(SAYS)
+        .filter_map(|(i, _)| {
+            let rest = &stderr[i + SAYS.len()..];
+            let end = rest
+                .find(|c: char| !c.is_ascii_digit())
+                .unwrap_or(rest.len());
+            rest[..end].parse().ok()
+        })
+        .collect()
+}
+
+/// One try of [`pr_activity`].
+fn pr_activity_once(dir: &Path, watched: &[u64]) -> Result<PrActivityRead> {
+    const THREADS: &str = "reviewThreads(last:30){nodes{isResolved comments(last:5){nodes{\
+        createdAt author{login}}}}}";
     // Yours with their unresolved threads and the newest word on them from anyone else;
-    // then the ones you're asked about, once each.
+    // then the ones you're asked about, once each; then the watched ones not among them.
     const JQ: &str = "def base: {number, title, url, draft: .isDraft, head: .headRefName, \
         oid: .headRefOid, author: (.author.login // \"\")}; .data as $d | $d.viewer.login as $me | \
-        ($d.mine.nodes[] | select(.number != null) | [.reviewThreads.nodes[] | \
-        select(.isResolved | not)] as $open | base + {mine: true, asked: false, unresolved: \
-        ($open | length), feedback_at: ([$open[].comments.nodes[] | select(.author.login != $me) \
-        | .createdAt] | max // \"\")}), ([$d.asked.nodes[], $d.assigned.nodes[]] | \
-        map(select(.number != null and .author.login != $me)) | unique_by(.number) | .[] | base \
-        + {mine: false, asked: true, unresolved: 0, feedback_at: \"\"})";
+        def yours: [.reviewThreads.nodes[] | select(.isResolved | not)] as $open | base + \
+        {mine: true, asked: false, unresolved: ($open | length), feedback_at: \
+        ([$open[].comments.nodes[] | select(.author.login != $me) | .createdAt] | max // \"\")}; \
+        ($d.mine.nodes[] | select(.number != null) | yours), ([$d.asked.nodes[], \
+        $d.assigned.nodes[]] | map(select(.number != null and .author.login != $me)) | \
+        unique_by(.number) | .[] | base + {mine: false, asked: true, unresolved: 0, \
+        feedback_at: \"\"}), ([$d.mine.nodes[], $d.asked.nodes[], $d.assigned.nodes[] | \
+        .number] as $seen | ($d.watched // {}) | to_entries[] | (.key[1:] | tonumber) as $n | \
+        .value | if . == null or .state != \"OPEN\" then {number: $n, gone: true} elif \
+        any($seen[]; . == $n) then empty elif .author.login == $me then yours else base + \
+        {mine: false, asked: false, unresolved: 0, feedback_at: \"\"} end)";
     const OPEN: &str = "repo:{owner}/{repo} is:pr is:open";
-    let raw = gh(
-        dir,
-        &[
-            "api",
-            "graphql",
-            // `-F` (not `-f`) so gh fills `{owner}` / `{repo}` in.
-            "-F",
-            &format!("mine={OPEN} author:@me"),
-            "-F",
-            &format!("asked={OPEN} review-requested:@me"),
-            "-F",
-            &format!("assigned={OPEN} assignee:@me"),
-            "-f",
-            &format!("query={QUERY}"),
-            "--jq",
-            JQ,
-        ],
-    )?;
+    let (vars, by_number) = if watched.is_empty() {
+        (String::new(), String::new())
+    } else {
+        let each: Vec<String> = watched
+            .iter()
+            .map(|n| format!("w{n}:pullRequest(number:{n}){{...f state {THREADS}}}"))
+            .collect();
+        (
+            ",$owner:String!,$name:String!".to_string(),
+            format!(
+                " watched:repository(owner:$owner,name:$name){{{}}}",
+                each.join(" ")
+            ),
+        )
+    };
+    let query = format!(
+        "query($mine:String!,$asked:String!,$assigned:String!{vars}){{viewer{{login}} \
+         mine:search(query:$mine,type:ISSUE,first:30){{nodes{{... on PullRequest{{...f \
+         {THREADS}}}}}}} asked:search(query:$asked,type:ISSUE,first:30){{nodes{{...f}}}} \
+         assigned:search(query:$assigned,type:ISSUE,first:30){{nodes{{...f}}}}{by_number}}} \
+         fragment f on PullRequest{{number title url isDraft headRefName headRefOid \
+         author{{login}}}}"
+    );
+    let (mine, asked, assigned) = (
+        format!("mine={OPEN} author:@me"),
+        format!("asked={OPEN} review-requested:@me"),
+        format!("assigned={OPEN} assignee:@me"),
+    );
+    let query = format!("query={query}");
+    // `-F` (not `-f`) so gh fills `{owner}` / `{repo}` in.
+    let mut args = vec![
+        "api", "graphql", "-F", &mine, "-F", &asked, "-F", &assigned, "-f", &query,
+    ];
+    if !watched.is_empty() {
+        args.extend(["-F", "owner={owner}", "-F", "name={repo}"]);
+    }
+    args.extend(["--jq", JQ]);
+    let raw = gh(dir, &args)?;
     parse_pr_activity(&raw)
 }
 
@@ -343,7 +421,7 @@ pub fn asked_pr(dir: &Path, number: u64) -> Result<Option<PrActivity>> {
             JQ,
         ],
     )?;
-    Ok(parse_pr_activity(&raw)?.into_iter().next())
+    Ok(parse_pr_activity(&raw)?.0.into_iter().next())
 }
 
 /// Note a small fix you pushed to pull request `number` (`dir`'s repo): a review comment
@@ -494,21 +572,34 @@ pub fn repo_slugs(dir: &Path) -> Vec<String> {
 /// Parse [`pr_activity`]'s output: one JSON object per line.
 ///
 /// ```
-/// let v = kyde_git::github::parse_pr_activity(concat!(
+/// let (v, gone) = kyde_git::github::parse_pr_activity(concat!(
 ///     r#"{"number":7,"title":"Fix","author":"amy","head":"fix","mine":false,"asked":true,"#,
-///     r#""oid":"abc","unresolved":0,"feedback_at":""}"#,
+///     r#""oid":"abc","unresolved":0,"feedback_at":""}"#, "\n",
+///     r#"{"number":5,"gone":true}"#,
 /// )).unwrap();
 /// assert_eq!((v[0].pr.number, v[0].asked, v[0].head_oid.as_str()), (7, true, "abc"));
+/// assert_eq!((v.len(), gone), (1, vec![5]));
 /// ```
-pub fn parse_pr_activity(text: &str) -> Result<Vec<PrActivity>> {
-    text.lines()
+pub fn parse_pr_activity(text: &str) -> Result<PrActivityRead> {
+    let mut gone = Vec::new();
+    let open = text
+        .lines()
         .filter(|l| !l.trim().is_empty())
-        .map(|l| {
-            let r: RawActivity = serde_json::from_str(l).map_err(|source| GitError::Json {
-                what: "gh api graphql pullRequests".into(),
-                source,
-            })?;
-            Ok(PrActivity {
+        .filter_map(|l| {
+            let r: RawActivity = match serde_json::from_str(l) {
+                Ok(r) => r,
+                Err(source) => {
+                    return Some(Err(GitError::Json {
+                        what: "gh api graphql pullRequests".into(),
+                        source,
+                    }));
+                }
+            };
+            if r.gone {
+                gone.push(r.number);
+                return None;
+            }
+            Some(Ok(PrActivity {
                 pr: PullRequest {
                     number: r.number,
                     title: r.title,
@@ -522,9 +613,10 @@ pub fn parse_pr_activity(text: &str) -> Result<Vec<PrActivity>> {
                 head_oid: r.oid,
                 unresolved: r.unresolved,
                 feedback_at: r.feedback_at,
-            })
+            }))
         })
-        .collect()
+        .collect::<Result<Vec<_>>>()?;
+    Ok((open, gone))
 }
 
 /// Check out pull request `number`'s branch in the worktree at `dir` (`gh pr checkout`, which

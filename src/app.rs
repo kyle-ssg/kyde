@@ -274,7 +274,6 @@ impl Kyde {
             scrollback_win: None,
             cleanup_win: None,
             close_tabs_win: None,
-            bulk_prs_win: None,
             own_use_win: None,
             settings_win: None,
             settings_section: SettingsSection::Appearance,
@@ -885,6 +884,10 @@ impl Kyde {
             self.agents_finish_rename(false, cx);
         } else if self.context_menu.is_some() {
             self.context_menu = None;
+        } else if self.agents_prs_screen() {
+            // Escape leaves the Something new screen, back to what was on screen.
+            #[cfg(feature = "terminal")]
+            self.agents_prs_close(cx);
         } else if self.find_shown(FindHost::Main) {
             self.close_find(&CloseFind, window, cx);
             return;

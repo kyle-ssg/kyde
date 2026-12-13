@@ -83,7 +83,7 @@ impl Kyde {
                     Some(found) => found.asked |= !found.mine,
                     None => list.push(a),
                 }
-                if self.bulk_prs_win.is_some() {
+                if self.agents.prs_screen {
                     self.agents.bulk = self.agents_bulk_targets();
                 }
                 note

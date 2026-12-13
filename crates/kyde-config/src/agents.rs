@@ -35,6 +35,11 @@ pub struct Space {
     /// groups).
     #[serde(default)]
     pub group: Option<u32>,
+    /// Watch its pull requests: each one assigned to you or with your review asked for is
+    /// reviewed (again on new commits), and new comments on your own are actioned, as soon as
+    /// Kyde sees them — none of it waits to be handed over.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub watch_prs: bool,
 }
 
 /// A named group of spaces in the sidebar ("Work", "Personal"): it folds away and drags as
@@ -222,8 +227,13 @@ pub struct AgentsCfg {
     /// the bulk button offers it again only once there's something new.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub pr_acted: std::collections::BTreeMap<String, PrActed>,
+    /// Keep watching the pull requests handed over from the Pull Requests window with this on
+    /// ([`PrActed::follow`]): their new commits get re-reviewed, and new comments on your own
+    /// get actioned, without asking. Off: they wait in the window, as the rest do.
+    #[serde(default = "yes")]
+    pub pr_follow: bool,
     /// Pull requests someone asked you to review outside GitHub (a DM a plugin read and
-    /// handed to Kyde, `kyde review <url>`), keyed by [`pr_key`]: the bulk button offers each
+    /// handed to Kyde, `kyde pr review <url>`), keyed by [`pr_key`]: the bulk button offers each
     /// as it does one GitHub asked you to review, until it's closed.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub asked: std::collections::BTreeMap<String, Asked>,
@@ -254,6 +264,10 @@ pub struct PrActed {
     /// empty: never actioned).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub comments_at: String,
+    /// Handed over from the Pull Requests window with "keep watching" ticked: while
+    /// [`AgentsCfg::pr_follow`] is on, what's new on it is handed over by itself.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub follow: bool,
 }
 
 /// [`AgentsCfg::pr_acted`]'s key for pull request `number` in project `space`.
@@ -286,14 +300,19 @@ macro_rules! judgment {
     };
 }
 
-/// The standard prompt a pull request's review agent starts with.
+/// The standard prompt a pull request's review agent starts with: find, then verify, then a
+/// TL;DR of what's outstanding before the detail.
 pub const REVIEW_PROMPT: &str = concat!(
-    "Review pull request #{number}: {title} by {author} ({url}). You're in a worktree on its \
-     branch ({branch}, into {base}). Read the description and discussion with `gh pr view \
-     {number} --comments` and the change with `gh pr diff {number}`, then review it: 1) \
-     correctness bugs, 2) security and data risks, 3) missing or weak tests, 4) clarity and \
-     maintainability. Cite file:line for each finding and say how sure you are; skip \
-     nitpicks. End with a verdict: approve, approve with nits, or request changes. ",
+    "Review pull request #{number}: {title} by {author} ({url}). \
+You're in a worktree on its branch ({branch}, into {base}). Read the description and \
+discussion with `gh pr view {number} --comments`, the change with `gh pr diff {number}`, and \
+the repo's own rules where it has them (CLAUDE.md, AGENTS.md, REVIEW.md or review.md). First \
+find candidates: bugs that would break existing behaviour or production, security risks, and \
+changes that stray from what the PR says it does or from those rules. Then verify each one \
+against the code (trace the callers, check the tests) and drop any that isn't real or doesn't \
+matter; skip style and nitpicks. Start your answer with a TL;DR: the verdict (approve, approve \
+with nits, or request changes) and each outstanding issue in one line. Then the detail for \
+each: file:line, why it matters, and how sure you are. ",
     judgment!(),
     " Don't push, comment on GitHub, or change code unless I ask."
 );
@@ -309,10 +328,15 @@ call: leave those in your review for the author.";
 
 /// The standard prompt for reviewing a pull request again.
 pub const REREVIEW_PROMPT: &str = concat!(
-    "Re-review pull request #{number}: {title} by {author} ({url}). You reviewed it before and \
-     the worktree now has its latest commits. Read `gh pr view {number} --comments` and `gh pr \
-     diff {number}`; focus on what changed since your last review and whether the earlier \
-     feedback was addressed — correctness bugs first. End with a verdict. ",
+    "Re-review pull request #{number}: {title} by {author} \
+({url}). You reviewed it before and the worktree now has its latest commits. Read `gh pr view \
+{number} --comments`, `gh pr diff {number}`, and the repo's own rules where it has them \
+(CLAUDE.md, AGENTS.md, REVIEW.md or review.md). Focus on what changed since your last review: \
+whether each earlier finding was addressed, and whether the new code brings bugs that would \
+break existing behaviour or production, security risks, or drift from what the PR says it does \
+or from those rules. Verify each candidate against the code before you report it; skip style \
+and nitpicks. Start with a TL;DR: the verdict and each issue still outstanding in one line. \
+Then the detail, with file:line. ",
     judgment!(),
     " Don't push, comment on GitHub, or change code unless I ask."
 );
@@ -447,6 +471,7 @@ impl Default for AgentsCfg {
             review_prompt: String::new(),
             rereview_prompt: String::new(),
             pr_acted: std::collections::BTreeMap::new(),
+            pr_follow: true,
             asked: std::collections::BTreeMap::new(),
             review_fixes: false,
         }
