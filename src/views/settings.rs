@@ -959,6 +959,19 @@ impl Kyde {
                 kyde_config::agents::REREVIEW_PROMPT,
                 cx,
             ))
+            .child(toggle(
+                "agents-review-fixes",
+                cfg.review_fixes,
+                "Reviews fix small issues themselves",
+                |c| c.review_fixes = !c.review_fixes,
+                cx,
+            ))
+            .child(div().pl(px(26.0)).text_color(t.line_number).child(
+                "A typo, an obvious off-by-one, a missing check, a failing lint: committed and \
+                 pushed to the pull request's branch, each noted on its line in a comment \
+                 that's resolved at once. Anything bigger — or a judgment call — stays in the \
+                 review for its author.",
+            ))
             .child(
                 div()
                     .pt_2()

@@ -222,6 +222,26 @@ pub struct AgentsCfg {
     /// the bulk button offers it again only once there's something new.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub pr_acted: std::collections::BTreeMap<String, PrActed>,
+    /// Pull requests someone asked you to review outside GitHub (a DM a plugin read and
+    /// handed to Kyde, `kyde review <url>`), keyed by [`pr_key`]: the bulk button offers each
+    /// as it does one GitHub asked you to review, until it's closed.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub asked: std::collections::BTreeMap<String, Asked>,
+    /// A review fixes the small issues it finds itself — pushes them and notes each on its
+    /// line in a resolved comment ([`FIXES`]); anything bigger stays in its review.
+    #[serde(default)]
+    pub review_fixes: bool,
+}
+
+/// Who asked you, outside GitHub, to review a pull request.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Debug, Default)]
+pub struct Asked {
+    /// Their name where they asked ("" when not known).
+    #[serde(default)]
+    pub from: String,
+    /// The link they sent.
+    #[serde(default)]
+    pub url: String,
 }
 
 /// What was last handed to an agent on one pull request.
@@ -255,21 +275,47 @@ without asking me what to do. Read the issue and its discussion with `gh issue v
 is straightforward, implement it, add focused tests and run them. If it's big or unclear, use \
 plan mode and give me an implementation plan to approve before coding.";
 
+/// The review prompts' word on calls that are yours to make, not the reviewer's: it asks with
+/// `AskUserQuestion`, which marks its tab as needing you — how Kyde tells you a PR wants your
+/// judgment.
+macro_rules! judgment {
+    () => {
+        "Some calls are mine, not yours: where the verdict turns on product direction, design, \
+         naming or taste rather than on whether the code is right, ask me with AskUserQuestion \
+         (the call, and the options as you see them) instead of deciding it."
+    };
+}
+
 /// The standard prompt a pull request's review agent starts with.
-pub const REVIEW_PROMPT: &str = "Review pull request #{number}: {title} by {author} ({url}). \
-You're in a worktree on its branch ({branch}, into {base}). Read the description and \
-discussion with `gh pr view {number} --comments` and the change with `gh pr diff {number}`, \
-then review it: 1) correctness bugs, 2) security and data risks, 3) missing or weak tests, 4) \
-clarity and maintainability. Cite file:line for each finding and say how sure you are; skip \
-nitpicks. End with a verdict: approve, approve with nits, or request changes. Don't push, \
-comment on GitHub, or change code unless I ask.";
+pub const REVIEW_PROMPT: &str = concat!(
+    "Review pull request #{number}: {title} by {author} ({url}). You're in a worktree on its \
+     branch ({branch}, into {base}). Read the description and discussion with `gh pr view \
+     {number} --comments` and the change with `gh pr diff {number}`, then review it: 1) \
+     correctness bugs, 2) security and data risks, 3) missing or weak tests, 4) clarity and \
+     maintainability. Cite file:line for each finding and say how sure you are; skip \
+     nitpicks. End with a verdict: approve, approve with nits, or request changes. ",
+    judgment!(),
+    " Don't push, comment on GitHub, or change code unless I ask."
+);
+
+/// Added to a review's prompt when reviews fix small issues ([`AgentsCfg::review_fixes`]) —
+/// the exception to its "don't push or comment"; `{number}` is filled in with the rest.
+pub const FIXES: &str = "One exception to that: fix the small issues yourself — a typo, an \
+obvious off-by-one, a missing check, a failing lint — each a few lines and clearly right. Commit \
+each fix on its own and push it to this branch, then note it on the line you changed with \
+`\"$KYDE_BIN\" pr fixed {number} <file>:<line> \"<what you changed and why>\"` (it leaves a \
+review comment there and resolves it). Don't fix anything bigger, or anything that's a judgment \
+call: leave those in your review for the author.";
 
 /// The standard prompt for reviewing a pull request again.
-pub const REREVIEW_PROMPT: &str = "Re-review pull request #{number}: {title} by {author} \
-({url}). You reviewed it before and the worktree now has its latest commits. Read `gh pr view \
-{number} --comments` and `gh pr diff {number}`; focus on what changed since your last review \
-and whether the earlier feedback was addressed — correctness bugs first. End with a verdict. \
-Don't push, comment on GitHub, or change code unless I ask.";
+pub const REREVIEW_PROMPT: &str = concat!(
+    "Re-review pull request #{number}: {title} by {author} ({url}). You reviewed it before and \
+     the worktree now has its latest commits. Read `gh pr view {number} --comments` and `gh pr \
+     diff {number}`; focus on what changed since your last review and whether the earlier \
+     feedback was addressed — correctness bugs first. End with a verdict. ",
+    judgment!(),
+    " Don't push, comment on GitHub, or change code unless I ask."
+);
 
 /// `template` with each `{key}` replaced by its value (unknown placeholders are left as is).
 ///
@@ -401,6 +447,8 @@ impl Default for AgentsCfg {
             review_prompt: String::new(),
             rereview_prompt: String::new(),
             pr_acted: std::collections::BTreeMap::new(),
+            asked: std::collections::BTreeMap::new(),
+            review_fixes: false,
         }
     }
 }
@@ -473,6 +521,27 @@ impl AgentsCfg {
     #[must_use]
     pub fn review_prompt(&self) -> &str {
         or_default(&self.review_prompt, REVIEW_PROMPT)
+    }
+
+    /// A review's prompt: `template` (a review or re-review one) with `values` filled in, and
+    /// — when [`Self::review_fixes`] is on, whatever the template — told to fix small issues
+    /// itself ([`FIXES`]).
+    ///
+    /// ```
+    /// use kyde_config::agents::AgentsCfg;
+    /// let mut cfg = AgentsCfg::default();
+    /// assert_eq!(cfg.review_text("Review #{number}.", &[("number", "7")]), "Review #7.");
+    /// cfg.review_fixes = true;
+    /// let p = cfg.review_text("Review #{number}.", &[("number", "7")]);
+    /// assert!(p.starts_with("Review #7. ") && p.contains("pr fixed 7 <file>:<line>"));
+    /// ```
+    #[must_use]
+    pub fn review_text(&self, template: &str, values: &[(&str, &str)]) -> String {
+        if self.review_fixes {
+            fill(&format!("{template} {FIXES}"), values)
+        } else {
+            fill(template, values)
+        }
     }
 
     /// The re-review prompt template in use (yours, else [`REREVIEW_PROMPT`]).
