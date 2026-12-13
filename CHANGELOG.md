@@ -45,6 +45,13 @@ See [RELEASING.md](RELEASING.md) for how releases are cut.
 * use the system command shell when opening the embedded terminal on Windows
 * **linux:** the AppImage starts on glibc 2.35 and newer (Ubuntu 22.04, Debian 12, Linux Mint 21), not only on 2.39+
 
+## [2.29.0](https://github.com/kyle-ssg/kyde/compare/kyde-v2.28.0...kyde-v2.29.0) (2026-12-13)
+
+
+### Features
+
+* **agents:** watch pull requests, and a Something new screen to manage them ([#312](https://github.com/kyle-ssg/kyde/issues/312)) ([8a6e888](https://github.com/kyle-ssg/kyde/commit/8a6e8884e2ad023ebdc1511668a5c9eb4dd16ca5))
+
 ## [2.28.0](https://github.com/kyle-ssg/kyde/compare/kyde-v2.27.1...kyde-v2.28.0) (2026-12-13)
 
 
