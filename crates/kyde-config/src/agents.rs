@@ -180,6 +180,11 @@ pub struct AgentsCfg {
     /// working / done) and session to Kyde.
     #[serde(default = "yes")]
     pub claude_hooks: bool,
+    /// Kyde may run Claude by itself (`claude -p` on Haiku, on your Claude login): the AI
+    /// "is this tab done?" check and the quick-action pick. Off, it never does
+    /// (`kyde_config::claude_usage` meters it when on).
+    #[serde(default = "yes")]
+    pub own_calls: bool,
     /// Play a sound when an agent finishes or needs input while you're elsewhere.
     #[serde(default = "yes")]
     pub sound: bool,
@@ -430,6 +435,7 @@ impl Default for AgentsCfg {
             tabs: std::collections::BTreeMap::new(),
             pinned: std::collections::BTreeSet::new(),
             claude_hooks: true,
+            own_calls: true,
             sound: true,
             dock_alerts: true,
             sort_attention: false,
@@ -762,7 +768,7 @@ pub fn make_agents_dir() -> std::io::Result<PathBuf> {
 
 /// `dir` (created with its parents if missing) readable, writable and enterable by its owner
 /// only.
-fn private_dir(dir: &Path) -> std::io::Result<()> {
+pub(crate) fn private_dir(dir: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
     #[cfg(unix)]
     {
