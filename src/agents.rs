@@ -4,6 +4,7 @@
 //! `views/agents.rs` (behind the `terminal` feature). A crate-root module, like
 //! `term_panel.rs`, so these tests always run.
 
+use kyde_config::claude_usage::Purpose;
 use std::time::{Duration, Instant};
 
 /// Output within this window marks a tab as working. Agent TUIs repaint their spinner many
@@ -1057,6 +1058,24 @@ fn claude_bin() -> std::path::PathBuf {
         .unwrap_or_else(|| "claude".into())
 }
 
+/// How the "is this tab done?" question opens ([`done_prompt`]) — what tells Kyde's runs of it
+/// apart in Claude Code's transcripts ([`own_call_purpose`]).
+const DONE_ASK: &str = "You're deciding whether an AI coding agent's terminal tab can be closed.";
+
+/// How the quick-action question opens ([`actions_prompt`]), likewise.
+const ACTIONS_ASK: &str = "An AI coding agent in a terminal tab has just finished a turn.";
+
+/// What a prompt Kyde sent by itself was for — `None` for one it didn't write.
+pub(crate) fn own_call_purpose(prompt: &str) -> Option<Purpose> {
+    if prompt.starts_with(DONE_ASK) {
+        Some(Purpose::DoneCheck)
+    } else if prompt.starts_with(ACTIONS_ASK) {
+        Some(Purpose::QuickActions)
+    } else {
+        None
+    }
+}
+
 /// The AI check's question about one tab, from what's known of it. It's asked only once the
 /// tab has gone quiet, so the latest prompt is usually answered on screen already: the
 /// question says so, or the model reads that prompt as still pending. And "committed" is
@@ -1079,7 +1098,7 @@ pub(crate) fn done_prompt(
         ""
     };
     format!(
-        "You're deciding whether an AI coding agent's terminal tab can be closed. Done means: \
+        "{DONE_ASK} Done means: \
          its task is finished (or abandoned), nothing is waiting on the user (no question, \
          approval or decision pending), and nothing it changed is left uncommitted (a task \
          that changed nothing, such as explaining or reviewing, has nothing to commit). A \
@@ -1098,28 +1117,68 @@ pub(crate) fn done_prompt(
 /// when it says so, `None` when not done or when the check couldn't run. Spawns `claude`
 /// (a few seconds): call it off the UI thread.
 pub(crate) fn ai_says_done(prompt: &str) -> Option<String> {
-    parse_verdict(&ask_small_model(prompt)?)
+    parse_verdict(&ask_small_model(prompt, Purpose::DoneCheck)?)
 }
 
-/// A small model's (`claude -p --model haiku`) reply to `prompt`; `None` when `claude` can't
-/// run. Spawns it (a few seconds): call it off the UI thread.
+/// Whether Kyde may run Claude by itself ([`ask_small_model`]): `AgentsCfg::own_calls`, set on
+/// launch and whenever it's switched. Until then it may not.
+static OWN_CALLS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Let Kyde run Claude by itself, or stop it ([`OWN_CALLS`]).
+pub(crate) fn set_own_calls(on: bool) {
+    OWN_CALLS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// A small model's (`claude -p --model haiku`) reply to `prompt`, asked for `purpose`; `None`
+/// when `claude` can't run, or Kyde may not run it ([`set_own_calls`]). Spawns it (a few
+/// seconds): call it off the UI thread.
+///
+/// This is the one place Kyde runs Claude by itself — with no prompt of yours behind it — so
+/// it's metered here: every run is recorded ([`kyde_config::claude_usage::record`]) from what
+/// Claude Code reports of it, for the sidebar's monitor of what these take of your week.
 ///
 /// `prompt` carries text nobody vetted (a terminal's last lines, a review comment that became
 /// a prompt), so the model only answers: it gets no tools and no MCP servers — your own
 /// `claude` settings may allow `gh` or `git` without asking, and text in a terminal could
 /// otherwise talk it into running them. A `claude` too old for these flags gives no reply.
-fn ask_small_model(prompt: &str) -> Option<String> {
+fn ask_small_model(prompt: &str, purpose: Purpose) -> Option<String> {
+    use kyde_config::claude_usage as usage;
+    // Never `claude` from tests.
+    if cfg!(test) || !OWN_CALLS.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    let at = now_secs();
     let out = std::process::Command::new(claude_bin())
         // Outside any project — and only your own settings count: the temp dir is shared on
         // Linux, where a `.claude/settings.json` somebody else left in it would run its hooks.
         .current_dir(std::env::temp_dir())
+        // Stream JSON: the reply comes with what it used and how much of your week is gone.
+        .args([
+            "-p",
+            "--model",
+            "haiku",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+        ])
         // `--tools` takes a list: a flag after it, never the prompt.
-        .args(["-p", "--model", "haiku"])
         .args(["--tools", "", "--strict-mcp-config"])
         .args(["--setting-sources", "user", prompt])
         .output()
         .ok()?;
-    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+    let run = usage::parse_run(&String::from_utf8_lossy(&out.stdout));
+    // A run cut short is recorded too: it may have spent before it failed.
+    if let Err(e) = usage::record(&usage::calls_path(), &usage::Call::new(at, purpose, &run)) {
+        eprintln!("kyde: couldn't record a Claude call: {e}");
+    }
+    run.reply
+}
+
+/// Now, in Unix seconds.
+pub(crate) fn now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0))
 }
 
 /// `Some(reason)` when the model's reply is `{"done": true, "reason": …}` (fenced or not).
@@ -1274,7 +1333,7 @@ pub(crate) fn actions_prompt(
         .map(|a| format!("- {}: {} — {}\n", a.id, a.label, a.hint))
         .collect();
     format!(
-        "An AI coding agent in a terminal tab has just finished a turn. Pick the one-click \
+        "{ACTIONS_ASK} Pick the one-click \
          follow-ups its user would plausibly want next, from the options below — none if \
          nothing fits (its work isn't finished, it asked the user something, or the user \
          is clearly heading elsewhere).\n\n\
@@ -1310,7 +1369,7 @@ pub(crate) fn parse_actions(reply: &str, options: &[QuickAction]) -> Option<Vec<
 /// ([`actions_prompt`]) — or, when it can't be asked, the first three. Spawns `claude` (a few
 /// seconds): call it off the UI thread.
 pub(crate) fn pick_actions(prompt: &str, options: Vec<QuickAction>) -> Vec<QuickAction> {
-    ask_small_model(prompt)
+    ask_small_model(prompt, Purpose::QuickActions)
         .and_then(|reply| parse_actions(&reply, &options))
         .unwrap_or_else(|| options.into_iter().take(3).collect())
 }
@@ -2206,25 +2265,7 @@ fn push_wrapped(out: &mut String, prefix: &str, text: &str) {
     }
 }
 
-/// Seconds since the Unix epoch for an ISO-8601 UTC time (`2026-10-29T14:38:38Z`).
-pub(crate) fn iso_secs(iso: &str) -> Option<i64> {
-    let (date, time) = iso.trim().split_once('T')?;
-    let mut d = date.split('-').map(str::parse::<i64>);
-    let (y, m, day) = (d.next()?.ok()?, d.next()?.ok()?, d.next()?.ok()?);
-    let mut tm = time
-        .trim_end_matches('Z')
-        .split(':')
-        .map(|x| x.split('.').next().unwrap_or("0").parse::<i64>());
-    let (hh, mm) = (tm.next()?.ok()?, tm.next()?.ok()?);
-    let ss = tm.next().and_then(Result::ok).unwrap_or(0);
-    // Days from the civil date (Howard Hinnant's algorithm).
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let doy = (153 * ((m + 9) % 12) + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    Some((era * 146_097 + doe - 719_468) * 86_400 + hh * 3600 + mm * 60 + ss)
-}
+pub(crate) use kyde_config::time::iso_secs;
 
 /// "just now" / "5 minutes ago" / "yesterday" / "last week" / "3 months ago" for an age.
 pub(crate) fn ago_text(secs: i64) -> String {
@@ -2245,10 +2286,7 @@ pub(crate) fn ago_text(secs: i64) -> String {
 
 /// How long ago an ISO-8601 UTC time was ("" if it doesn't parse).
 pub(crate) fn iso_ago(iso: &str) -> String {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0));
-    iso_secs(iso).map_or_else(String::new, |t| ago_text(now - t))
+    iso_secs(iso).map_or_else(String::new, |t| ago_text(now_secs() - t))
 }
 
 const ADJECTIVES: &[&str] = &[
