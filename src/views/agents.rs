@@ -18,6 +18,7 @@ mod ci;
 mod context;
 #[cfg(feature = "terminal")]
 mod find;
+mod own_use;
 #[cfg(feature = "terminal")]
 mod quick_actions;
 
@@ -3606,6 +3607,7 @@ impl Kyde {
         }
         if ticks.is_multiple_of(SWEEP_EVERY_TICKS) {
             self.agents_sweep(false, cx);
+            self.agents_read_own_use(cx);
         }
         true
     }
@@ -5369,6 +5371,7 @@ impl Kyde {
             let pinned = self.agents.cfg.pinned.contains(wt);
             for t in &g.tabs {
                 let ask = rules.ai_done
+                    && self.agents.cfg.own_calls
                     && !pinned
                     && budget > 0
                     && t.agent
@@ -7040,6 +7043,7 @@ impl Kyde {
                     );
                 d.child(div().flex_none().px_1p5().py_1p5().child(add))
             })
+            .child(self.render_agents_own_use(cx))
             .children(note)
             .into_any_element()
     }

@@ -1659,6 +1659,25 @@ struct AgentsView {
     contexts_loaded: bool,
     /// The CI tab: each project's GitHub Actions runs and the selected one's jobs + log.
     ci: CiView,
+    /// Kyde's own Claude calls this week, for the sidebar's monitor and its window.
+    own_use: OwnUse,
+}
+
+/// Kyde's own Claude calls this week — the `claude -p` runs it makes with no prompt of yours
+/// behind them — as the sidebar's monitor and its window show them (`views/agents/own_use.rs`).
+#[derive(Default)]
+struct OwnUse {
+    /// The week's calls, summed up from their record.
+    summary: kyde_config::claude_usage::Summary,
+    /// Everything Claude Code spent on this Mac this week, at list prices: `None` until read —
+    /// it's read only while Kyde's own calls cost something this week.
+    all_usd: Option<f64>,
+    /// The transcript reader, kept so each read takes only what's new; out while one runs.
+    spend: Option<kyde_config::claude_usage::Spend>,
+    /// A read is under way.
+    reading: bool,
+    /// Read at least once.
+    loaded: bool,
 }
 
 /// The Agents sidebar's CI tab (see `views/agents/ci.rs`). The selected run is the shared
@@ -2022,6 +2041,7 @@ struct AiCheck {
 impl AgentsView {
     fn new(cx: &mut Context<Kyde>) -> Self {
         let cfg = kyde_config::agents::AgentsCfg::load();
+        agents::set_own_calls(cfg.own_calls);
         let default_cmd_input = cx.new(|cx| {
             let mut e = CodeEditor::single_line(cx, kyde_config::agents::DEFAULT_COMMAND);
             e.set_content(cfg.command.clone(), Lang::PlainText, cx);
@@ -2246,6 +2266,7 @@ impl AgentsView {
             autostarted: false,
             contexts_loaded: false,
             ci: CiView::new(),
+            own_use: OwnUse::default(),
         }
     }
 }
@@ -2905,6 +2926,8 @@ struct Kyde {
     /// Agents view: the "Close tab?" confirmation window.
     close_tabs_win: Option<gpui::WindowHandle<ModalWindow>>,
     bulk_prs_win: Option<gpui::WindowHandle<ModalWindow>>,
+    /// Agents view: the monitor of Kyde's own Claude calls.
+    own_use_win: Option<gpui::WindowHandle<ModalWindow>>,
     /// "What's New" changelog — a native modal window mirroring GitHub Releases (issue #71).
     changelog_win: Option<gpui::WindowHandle<ModalWindow>>,
     /// Its state: the fetched release list, the selected row, and the markdown pane.
@@ -3076,6 +3099,8 @@ enum ModalKind {
     /// unreviewed and actions the unresolved comments.
     #[cfg_attr(not(feature = "terminal"), allow(dead_code))]
     BulkPrs,
+    /// Agents view: Kyde's own Claude calls this week — what they take of it, and the switch.
+    OwnUse,
 }
 
 /// Changelog-window state (issue #71): the GitHub release list, which one is showing, and
@@ -3330,6 +3355,7 @@ impl Render for ModalWindow {
             ModalKind::CloseTabs => k.render_close_tabs_body(kcx),
             ModalKind::Scrollback => k.render_scrollback_body(kcx),
             ModalKind::BulkPrs => k.render_bulk_prs_body(kcx),
+            ModalKind::OwnUse => k.render_own_use_body(kcx),
         });
         // ⌘F over a pane here: the body floats the find bar over its panes (`find_bar`).
         let host = FindHost::Modal(kind);
@@ -3928,6 +3954,7 @@ impl gpui::AssetSource for Assets {
             "icons/terminal.svg" => include_bytes!("../assets/icons/terminal.svg"),
             // Agents view (rail icon, add-space, clean-up-idle-tabs).
             "icons/bot.svg" => include_bytes!("../assets/icons/bot.svg"),
+            "icons/gauge.svg" => include_bytes!("../assets/icons/gauge.svg"),
             "icons/eraser.svg" => include_bytes!("../assets/icons/eraser.svg"),
             "icons/list-checks.svg" => include_bytes!("../assets/icons/list-checks.svg"),
             // Its window's rows: a review to start / comments to action.
@@ -4590,10 +4617,11 @@ fn apply_shot(view: &mut Kyde, name: &str, window: &mut Window, cx: &mut Context
         // on glass with KYDE_SHOT_OWN_FINDER; KYDE_SHOT_QUERY types into it. `agents-bulk`
         // (manual, validation): KYDE_SHOT_PROJECTS (`:`-separated git repos, no remote) as more
         // projects, made-up PRs for each, and the bulk PR window open — the first project
-        // with a row unticked, the last folded.
+        // with a row unticked, the last folded. `agents-own-use` (manual, validation): the
+        // window of Kyde's own Claude calls open, from the record in KYDE_AGENTS_DIR.
         #[cfg(feature = "terminal")]
         "agents" | "agents-background" | "agents-code" | "agents-groups" | "agents-add"
-        | "agents-model" | "agents-actions" | "agents-bulk" => {
+        | "agents-model" | "agents-actions" | "agents-bulk" | "agents-own-use" => {
             // Real paths, as git lists them (a symlinked fixture dir would show twice).
             let real = |p: PathBuf| p.canonicalize().unwrap_or(p);
             let root = std::env::var("KYDE_SHOT_REPO")
@@ -4757,6 +4785,9 @@ fn apply_shot(view: &mut Kyde, name: &str, window: &mut Window, cx: &mut Context
                 // KYDE_SHOT_SUB: which of them is on screen (`a0` = the finished one).
                 view.agents.sub_shown = std::env::var("KYDE_SHOT_SUB").ok();
                 view.agents_select(there.clone(), cx);
+            }
+            if name == "agents-own-use" {
+                view.agents_open_own_use(cx);
             }
             if name == "agents-bulk" {
                 use kyde_git::github::{PrActivity, PullRequest};
