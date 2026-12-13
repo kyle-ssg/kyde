@@ -13,6 +13,8 @@ use std::path::Path;
 use std::time::Duration;
 use std::time::Instant;
 
+#[cfg(feature = "terminal")]
+mod asked;
 mod ci;
 #[cfg(feature = "terminal")]
 mod context;
@@ -1763,7 +1765,7 @@ impl Kyde {
         pr: &kyde_git::github::PullRequest,
         base: &str,
     ) -> String {
-        kyde_config::agents::fill(
+        self.agents.cfg.review_text(
             template,
             &[
                 ("number", &pr.number.to_string()),
@@ -4520,14 +4522,21 @@ impl Kyde {
         self.agents
             .pr_activity_at
             .insert(space.clone(), Instant::now());
+        let asked = self.agents_asked_in(&space);
         cx.spawn(async move |this, cx| {
             let dir = space.clone();
             let r = cx
                 .background_executor()
-                .spawn(async move { kyde_git::github::pr_activity(&dir) })
+                .spawn(async move {
+                    kyde_git::github::pr_activity(&dir)
+                        .and_then(|list| crate::agents::with_asked(&dir, list, &asked))
+                })
                 .await;
             this.update(cx, |this, cx| match r {
-                Ok(list) => this.agents_set_pr_activity(space, list, cx),
+                Ok((list, closed)) => {
+                    this.agents_forget_asked(&space, &closed, cx);
+                    this.agents_set_pr_activity(space, list, cx);
+                }
                 Err(_) =>
                 {
                     #[cfg(feature = "terminal")]
@@ -4539,6 +4548,32 @@ impl Kyde {
             .ok();
         })
         .detach();
+    }
+
+    /// The pull requests in `space` you were asked to review outside GitHub (their numbers).
+    fn agents_asked_in(&self, space: &Path) -> Vec<u64> {
+        let prefix = format!("{}#", space.display());
+        self.agents
+            .cfg
+            .asked
+            .keys()
+            .filter_map(|k| k.strip_prefix(&prefix)?.parse().ok())
+            .collect()
+    }
+
+    /// Forget the pull requests in `space` you were asked to review outside GitHub that are
+    /// `closed` now.
+    fn agents_forget_asked(&mut self, space: &Path, closed: &[u64], cx: &mut Context<Self>) {
+        let before = self.agents.cfg.asked.len();
+        for &n in closed {
+            self.agents
+                .cfg
+                .asked
+                .remove(&kyde_config::agents::pr_key(space, n));
+        }
+        if self.agents.cfg.asked.len() != before {
+            self.agents_save(cx);
+        }
     }
 
     /// `space`'s open PRs as they stand for you are in: keep them, and forget what was acted
@@ -4927,6 +4962,14 @@ impl Kyde {
                     let mut line = format!("{} · {}", pr.author, pr.head);
                     if pr.draft {
                         line.push_str(" · draft");
+                    }
+                    let asked = self
+                        .agents
+                        .cfg
+                        .asked
+                        .get(&kyde_config::agents::pr_key(&space, pr.number));
+                    if let Some(asked) = asked.filter(|a| !a.from.is_empty()) {
+                        line.push_str(&format!(" · asked by {}", asked.from));
                     }
                     if acted.is_some_and(|p| !p.reviewed_head.is_empty()) {
                         line.push_str(" · new commits since its last review");

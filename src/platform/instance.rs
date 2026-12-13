@@ -25,6 +25,14 @@ pub(crate) enum Request {
     Open(PathBuf),
     /// No path given (bare `kyde`) — just bring the running window forward.
     Activate,
+    /// `kyde review <url> [--from <who>]` (a plugin, from a DM): someone asked you to review
+    /// this pull request — it joins the Pull Requests button's list. Doesn't raise the window.
+    Review {
+        /// The pull request's link.
+        url: String,
+        /// Who asked ("" when not known).
+        from: String,
+    },
 }
 
 /// Whether the single-instance guard is active for this launch. Off when explicitly disabled
@@ -41,6 +49,11 @@ pub(crate) fn encode(req: &Request) -> String {
     match req {
         Request::Open(p) => format!("open\t{}\n", p.display()),
         Request::Activate => "activate\n".to_string(),
+        // Tabs and newlines would split the line: a name never needs them.
+        Request::Review { url, from } => {
+            let clean = |s: &str| s.replace(['\t', '\n', '\r'], " ");
+            format!("review\t{}\t{}\n", clean(url), clean(from))
+        }
     }
 }
 
@@ -50,6 +63,13 @@ pub(crate) fn decode(payload: &str) -> Request {
     let line = payload.lines().next().unwrap_or("").trim_end();
     match line.split_once('\t') {
         Some(("open", p)) if !p.is_empty() => Request::Open(PathBuf::from(p)),
+        Some(("review", rest)) => {
+            let (url, from) = rest.split_once('\t').unwrap_or((rest, ""));
+            Request::Review {
+                url: url.into(),
+                from: from.into(),
+            }
+        }
         _ => Request::Activate,
     }
 }
@@ -205,6 +225,18 @@ mod tests {
         let open = Request::Open(PathBuf::from("/Users/x/my repo"));
         assert_eq!(decode(&encode(&open)), open, "spaces survive the wire");
         assert_eq!(decode(&encode(&Request::Activate)), Request::Activate);
+        let review = Request::Review {
+            url: "https://github.com/o/r/pull/7".into(),
+            from: "Amy\tLee\n".into(),
+        };
+        assert_eq!(
+            decode(&encode(&review)),
+            Request::Review {
+                url: "https://github.com/o/r/pull/7".into(),
+                from: "Amy Lee".into(),
+            },
+            "a name can't split the line"
+        );
         // Anything unexpected raises the window rather than opening a bogus project.
         assert_eq!(decode(""), Request::Activate);
         assert_eq!(decode("open\t"), Request::Activate);

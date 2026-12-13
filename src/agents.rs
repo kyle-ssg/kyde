@@ -2206,6 +2206,29 @@ fn push_wrapped(out: &mut String, prefix: &str, text: &str) {
     }
 }
 
+/// `list` — a project's open pull requests as GitHub's searches found them — with the ones you
+/// were asked to review elsewhere (`asked`: their numbers, `AgentsCfg::asked`) read in and
+/// marked asked, and which of those are closed now (or turned out to be your own). Runs `gh`
+/// for each: call it off the UI thread. Any read failing fails it all — the list as it was is
+/// kept, rather than one that's lost a PR you reviewed.
+pub(crate) fn with_asked(
+    dir: &std::path::Path,
+    mut list: Vec<kyde_git::github::PrActivity>,
+    asked: &[u64],
+) -> Result<(Vec<kyde_git::github::PrActivity>, Vec<u64>), kyde_git::GitError> {
+    let mut closed = Vec::new();
+    for &n in asked {
+        match kyde_git::github::asked_pr(dir, n)? {
+            None => closed.push(n),
+            Some(a) => match list.iter_mut().find(|l| l.pr.number == n) {
+                Some(found) => found.asked |= !found.mine,
+                None => list.push(a),
+            },
+        }
+    }
+    Ok((list, closed))
+}
+
 /// Seconds since the Unix epoch for an ISO-8601 UTC time (`2026-10-29T14:38:38Z`).
 pub(crate) fn iso_secs(iso: &str) -> Option<i64> {
     let (date, time) = iso.trim().split_once('T')?;

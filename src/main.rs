@@ -19,6 +19,10 @@ mod agent_host;
 mod agents;
 mod app;
 mod divider;
+#[cfg(all(feature = "terminal", unix))]
+mod plugin_host;
+#[cfg(all(feature = "terminal", unix))]
+mod pr_cli;
 // Always compiled (so its unit tests run in any feature set), but only *used* behind the
 // `terminal` feature — allow dead code when that's off.
 #[cfg_attr(not(feature = "terminal"), allow(dead_code))]
@@ -4839,6 +4843,14 @@ fn apply_shot(view: &mut Kyde, name: &str, window: &mut Window, cx: &mut Context
                         .pr_activity
                         .insert(space, list.into_iter().map(pr).collect());
                 }
+                // One a colleague asked for in a Slack DM (a plugin handed it over).
+                view.agents.cfg.asked.insert(
+                    kyde_config::agents::pr_key(&first, 308),
+                    kyde_config::agents::Asked {
+                        from: "ana on Slack".into(),
+                        url: String::new(),
+                    },
+                );
                 view.agents_bulk_open(cx);
                 view.agents.bulk_skip.insert((false, first, 308));
                 if let Some(last) = view.agents.cfg.spaces.last() {
@@ -5040,6 +5052,14 @@ fn main() {
         {
             std::process::exit(agent_cli::run(args.get(2..).unwrap_or_default()));
         }
+        // `kyde pr review|fixed …`: pull requests from plugins and review agents.
+        if args.get(1).map(String::as_str) == Some("pr")
+            && args
+                .get(2)
+                .is_some_and(|c| pr_cli::COMMANDS.contains(&c.as_str()))
+        {
+            std::process::exit(pr_cli::run(args.get(2..).unwrap_or_default()));
+        }
     }
     reexec_with_proper_name();
     set_app_name();
@@ -5226,10 +5246,28 @@ fn main() {
             if let Some((guard, _thread)) = instance::listen(move |req| {
                 let _ = tx.unbounded_send(req);
             }) {
+                // The instance runs the plugins in `~/.kyde/plugins`, and stops them at quit.
+                #[cfg(feature = "terminal")]
+                {
+                    let plugins = plugin_host::Plugins::start();
+                    cx.on_app_quit(move |_| {
+                        plugins.stop();
+                        async {}
+                    })
+                    .detach();
+                }
                 cx.spawn(async move |cx| {
                     let _guard = guard;
                     while let Some(req) = futures::StreamExt::next(&mut rx).await {
                         let ok = window.update(cx, |view, window, cx| {
+                            // A plugin's: it only joins a list — Kyde stays where it is.
+                            if let instance::Request::Review { url, from } = req {
+                                #[cfg(feature = "terminal")]
+                                view.agents_asked(url, from, cx);
+                                #[cfg(not(feature = "terminal"))]
+                                let _ = (url, from);
+                                return;
+                            }
                             if let instance::Request::Open(path) = req {
                                 view.open_folder(path, cx);
                                 window.focus(&view.focus_handle(cx));
