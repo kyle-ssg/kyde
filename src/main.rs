@@ -3989,6 +3989,7 @@ impl gpui::AssetSource for Assets {
             "icons/copy.svg" => include_bytes!("../assets/icons/copy.svg"),
             "icons/clipboard.svg" => include_bytes!("../assets/icons/clipboard.svg"),
             "icons/chevron-right.svg" => include_bytes!("../assets/icons/chevron-right.svg"),
+            "icons/chevron-left.svg" => include_bytes!("../assets/icons/chevron-left.svg"),
             "icons/x.svg" => include_bytes!("../assets/icons/x.svg"),
             "icons/maximize-2.svg" => include_bytes!("../assets/icons/maximize-2.svg"),
             "icons/minimize-2.svg" => include_bytes!("../assets/icons/minimize-2.svg"),
@@ -8891,6 +8892,13 @@ mod gpui_smoke_tests {
                     (numbers(&review), numbers(&comments)),
                     (vec![4, 9], vec![5])
                 );
+            })
+            .unwrap();
+        // Escape goes back.
+        handle
+            .update(&mut vcx, |k, w, cx| {
+                k.act_escape(&EscapeKey, w, cx);
+                assert!(!k.agents.prs_screen, "Escape leaves the screen");
             })
             .unwrap();
     }

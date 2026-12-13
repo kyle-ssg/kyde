@@ -5020,6 +5020,7 @@ impl Kyde {
         self.agents.bulk_skip.clear();
         self.agents.bulk_folded.clear();
         self.agents.prs_screen = true;
+        self.agents.focus_pending = true;
         cx.notify();
     }
 
@@ -5345,10 +5346,19 @@ impl Kyde {
             let verb = if parts.is_empty() { "Action" } else { "action" };
             parts.push(format!("{verb} comments on {}", comments.len()));
         }
-        let done = btn_secondary("prs-done", "Done").on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|this, _e, _w, cx| this.agents_prs_close(cx)),
-        );
+        let back = ui::icon_btn("prs-back", 26.0)
+            .debug_selector(|| "prs-back".into())
+            .child(
+                svg()
+                    .path("icons/chevron-left.svg")
+                    .size(px(18.0))
+                    .text_color(t.text),
+            )
+            .tooltip(ui::tip("Back (Esc)"))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _e, _w, cx| this.agents_prs_close(cx)),
+            );
         let go = if parts.is_empty() {
             btn_primary_state("bulk-go", "Start agents", true)
         } else {
@@ -5378,14 +5388,7 @@ impl Kyde {
                 cx.notify();
             }),
         );
-        let heading = |label: &'static str| {
-            div()
-                .pt_3()
-                .text_size(px(fs + 2.0))
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .child(label)
-        };
-        let note = |text: String| div().text_color(t.line_number).child(text);
+        let note = |text: String| div().pt_2().text_color(t.line_number).child(text);
         div()
             .flex()
             .flex_col()
@@ -5404,18 +5407,19 @@ impl Kyde {
                     .flex_row()
                     .items_center()
                     .gap_2()
-                    .px_4()
+                    .pl_2()
+                    .pr_4()
                     .py_2()
                     .border_b_1()
                     .border_color(t.divider)
+                    .child(back)
                     .child(
                         div()
                             .flex_1()
                             .text_size(px(fs + 3.0))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child("Pull Requests"),
-                    )
-                    .child(done),
+                            .child("Something new"),
+                    ),
             )
             .child(
                 div()
@@ -5428,7 +5432,6 @@ impl Kyde {
                     .gap_1()
                     .px_4()
                     .pb_4()
-                    .child(heading("Something new"))
                     .child(note(
                         "Each ticked pull request gets an agent in its own pr-<n> worktree: a \
                          review for the ones you're asked to review, the unresolved review \
@@ -6614,6 +6617,11 @@ impl Kyde {
     /// window tree yet; same gotcha as `focus_active_terminal`), or the app root if none. A
     /// find that just stepped into it keeps the keyboard in its query box.
     pub(crate) fn agents_focus_visible(&self, window: &mut Window, cx: &mut Context<Self>) {
+        // The Something new screen hides the tab: the root has the keyboard (its Escape).
+        if self.agents_prs_screen() {
+            window.focus(&self.focus_handle);
+            return;
+        }
         let Some((wt, i)) = self.agents_visible_tab() else {
             window.focus(&self.focus_handle);
             return;
@@ -6953,7 +6961,7 @@ impl Kyde {
     }
 
     /// Whether the Pull Requests screen is up (never without a terminal: no agents).
-    fn agents_prs_screen(&self) -> bool {
+    pub(crate) fn agents_prs_screen(&self) -> bool {
         #[cfg(feature = "terminal")]
         return self.agents.prs_screen;
         #[cfg(not(feature = "terminal"))]
@@ -7332,8 +7340,8 @@ impl Kyde {
             let w =
                 6.0 + 14.0 + count.as_ref().map_or(0.0, |c| 4.0 + text_w(c, fs - 1.0)) + 6.0 + 2.0;
             let tip = if n == 0 {
-                "Pull requests: nothing new for an agent on the ones you're the author, a \
-                 reviewer or an assignee of — click to check again"
+                "Nothing new for an agent on the pull requests you're the author, a reviewer or \
+                 an assignee of — click to check again, and to see what's watched"
                     .to_string()
             } else {
                 format!(
@@ -7346,7 +7354,7 @@ impl Kyde {
                 .id("agents-bulk")
                 .debug_selector(|| "agents-bulk".into())
                 .group("agents-bulk")
-                .tooltip(ui::tip(tip))
+                .tooltip(ui::tip_titled("Something new", tip))
                 .flex()
                 .flex_row()
                 .flex_none()

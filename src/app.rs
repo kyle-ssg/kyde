@@ -882,6 +882,10 @@ impl Kyde {
             self.agents_finish_rename(false, cx);
         } else if self.context_menu.is_some() {
             self.context_menu = None;
+        } else if self.agents_prs_screen() {
+            // Escape leaves the Something new screen, back to what was on screen.
+            #[cfg(feature = "terminal")]
+            self.agents_prs_close(cx);
         } else if self.find_shown(FindHost::Main) {
             self.close_find(&CloseFind, window, cx);
             return;
