@@ -1790,6 +1790,9 @@ struct WtStart {
     tab: String,
     origin: String,
     doing: String,
+    /// Take you to it while it's set up (else it's set up out of sight: Kyde following up
+    /// on a pull request by itself).
+    focus: bool,
 }
 
 /// What's being renamed in the Agents sidebar / tab strip.
@@ -8724,6 +8727,7 @@ mod gpui_smoke_tests {
         let acted = |head: &str, at: &str| kyde_config::agents::PrActed {
             reviewed_head: head.into(),
             comments_at: at.into(),
+            follow: false,
         };
         handle
             .update(cx, |k, _w, cx| {
@@ -8842,6 +8846,108 @@ mod gpui_smoke_tests {
                     (numbers(&review), numbers(&comments)),
                     (vec![4, 9], vec![5])
                 );
+            })
+            .unwrap();
+    }
+
+    /// Watching: what's new on a PR handed over from the window with "keep watching" ticked
+    /// (while it still is), or on any PR of a watched project, is followed up by itself — new
+    /// commits on another's, new comments on yours — and never waits in the bulk window. A
+    /// watched PR stays followed off the list (your review no longer asked for) until it's
+    /// merged or closed, which takes its record, watch and all, with it.
+    #[cfg(feature = "terminal")]
+    #[gpui::test]
+    fn agents_prs_follow_up_only_watched_ones(cx: &mut TestAppContext) {
+        use kyde_git::github::{PrActivity, PullRequest};
+        let (handle, dir) = boot(cx);
+        let pr = |number: u64, mine, oid: &str, unresolved, at: &str| PrActivity {
+            pr: PullRequest {
+                number,
+                title: "t".into(),
+                url: String::new(),
+                author: "a".into(),
+                head: format!("h{number}"),
+                draft: false,
+            },
+            mine,
+            asked: !mine,
+            head_oid: oid.into(),
+            unresolved,
+            feedback_at: at.into(),
+        };
+        let acted = |head: &str, at: &str, follow| kyde_config::agents::PrActed {
+            reviewed_head: head.into(),
+            comments_at: at.into(),
+            follow,
+        };
+        let (day1, day2) = ("2026-12-01T10:00:00Z", "2026-12-02T10:00:00Z");
+        let numbers = |v: &[PrJob]| -> Vec<u64> { v.iter().map(|(_, a)| a.pr.number).collect() };
+        handle
+            .update(cx, |k, _w, _cx| {
+                k.agents.cfg.spaces = vec![kyde_config::agents::Space {
+                    path: dir.clone(),
+                    ..Default::default()
+                }];
+                k.agents.git_spaces.insert(dir.clone());
+                let key = |n| kyde_config::agents::pr_key(&dir, n);
+                k.agents.cfg.pr_acted.insert(key(1), acted("o1", "", true));
+                k.agents.cfg.pr_acted.insert(key(2), acted("o2", "", false));
+                k.agents.cfg.pr_acted.insert(key(3), acted("", day1, true));
+                k.agents.cfg.pr_acted.insert(key(4), acted("o4", "", true));
+                k.agents.pr_activity.insert(
+                    dir.clone(),
+                    vec![
+                        // New commits: watched, and not.
+                        pr(1, false, "o1-new", 0, ""),
+                        pr(2, false, "o2-new", 0, ""),
+                        // New comments on yours, watched.
+                        pr(3, true, "o3", 1, day2),
+                        // Watched, but nothing new.
+                        pr(4, false, "o4", 0, ""),
+                    ],
+                );
+                assert!(k.agents.cfg.pr_follow, "on unless you turn it off");
+                let (review, comments) = k.agents_follow_up_targets(&dir);
+                assert_eq!((numbers(&review), numbers(&comments)), (vec![1], vec![3]));
+                let b = k.agents_bulk_targets();
+                assert_eq!(
+                    (numbers(&b.review), numbers(&b.comments)),
+                    (vec![2], vec![])
+                );
+                // Watching off: they all wait in the window.
+                k.agents.cfg.pr_follow = false;
+                let (review, comments) = k.agents_follow_up_targets(&dir);
+                assert!(review.is_empty() && comments.is_empty());
+                let b = k.agents_bulk_targets();
+                assert_eq!(
+                    (numbers(&b.review), numbers(&b.comments)),
+                    (vec![1, 2], vec![3])
+                );
+                // The whole project watched: all of it is picked up, none of it waits.
+                k.agents.cfg.spaces[0].watch_prs = true;
+                let (review, comments) = k.agents_follow_up_targets(&dir);
+                assert_eq!(
+                    (numbers(&review), numbers(&comments)),
+                    (vec![1, 2], vec![3])
+                );
+                assert_eq!(k.agents_bulk_count(), 0);
+                k.agents.cfg.spaces[0].watch_prs = false;
+            })
+            .unwrap();
+        handle
+            .update(cx, |k, _w, cx| {
+                // Off the list (reviewed, so no longer asked): an unwatched one is forgotten,
+                // a watched one is still followed — by number…
+                let list: Vec<PrActivity> = k.agents.pr_activity[&dir][2..].to_vec();
+                k.agents_set_pr_activity(dir.clone(), list, cx);
+                let key = |n| kyde_config::agents::pr_key(&dir, n);
+                assert!(!k.agents.cfg.pr_acted.contains_key(&key(2)));
+                assert!(k.agents.cfg.pr_acted[&key(1)].follow);
+                assert_eq!(k.agents_watched_prs(&dir), vec![1, 3, 4]);
+                // …until GitHub says it's merged: then nothing of it is kept.
+                k.agents_drop_prs(&dir, &[1], cx);
+                assert!(!k.agents.cfg.pr_acted.contains_key(&key(1)));
+                assert_eq!(k.agents_watched_prs(&dir), vec![3, 4]);
             })
             .unwrap();
     }
@@ -9054,10 +9160,18 @@ mod gpui_smoke_tests {
                         _ => None,
                     })
                     .collect();
-                // The jumps first, then (no groups yet) the project's own entries.
+                // The jumps and the watch first, then (no groups yet) the project's own
+                // entries.
                 assert_eq!(
                     labels,
-                    ["Issues", "Pull Requests", "CI", "New Group…", "Rename…"]
+                    [
+                        "Issues",
+                        "Pull Requests",
+                        "CI",
+                        "Watch Pull Requests",
+                        "New Group…",
+                        "Rename…"
+                    ]
                 );
             })
             .unwrap();

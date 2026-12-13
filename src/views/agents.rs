@@ -1043,6 +1043,14 @@ impl Kyde {
         for wt in std::iter::once(&removed.path).chain(&removed.worktrees) {
             self.agents.cfg.pinned.remove(wt);
         }
+        // Nor what was handed over (and watched) on its pull requests.
+        let prefix = kyde_config::agents::pr_key(&removed.path, 0);
+        let prefix = prefix.trim_end_matches('0');
+        self.agents.cfg.pr_acted.retain(|k, _| {
+            k.strip_prefix(prefix)
+                .is_none_or(|n| n.parse::<u64>().is_err())
+        });
+        self.agents.pr_activity.remove(&removed.path);
         #[cfg(feature = "terminal")]
         for wt in std::iter::once(&removed.path).chain(&removed.worktrees) {
             if let Some(g) = self.agents.tabs.remove(wt) {
@@ -1151,14 +1159,19 @@ impl Kyde {
         cx: &mut Context<Self>,
     ) {
         let path = kyde_config::agents::worktree_path(&space, &name);
+        let focus = start.as_ref().is_none_or(|s| s.focus);
         // Already on its way (a second click).
         if self.agents.creating.iter().any(|c| c.path == path) {
-            self.agents.side_tab = SideTab::Code;
-            self.agents.selected = Some(path);
-            cx.notify();
+            if focus {
+                self.agents.side_tab = SideTab::Code;
+                self.agents.selected = Some(path);
+                cx.notify();
+            }
             return;
         }
-        self.agents_reveal(&space);
+        if focus {
+            self.agents_reveal(&space);
+        }
         let teleport = matches!(source, WtSource::Teleport);
         let doing = match &start {
             Some(s) => s.doing.clone(),
@@ -1172,9 +1185,11 @@ impl Kyde {
             doing,
         });
         // Straight to it: its setup screen shows until the agent starts.
-        self.agents.side_tab = SideTab::Code;
-        self.agents.selected = Some(path.clone());
-        self.agents.note = None;
+        if focus {
+            self.agents.side_tab = SideTab::Code;
+            self.agents.selected = Some(path.clone());
+            self.agents.note = None;
+        }
         cx.notify();
         cx.spawn(async move |this, cx| {
             let (repo_dir, dest, src) = (space.clone(), path.clone(), source.clone());
@@ -1271,10 +1286,16 @@ impl Kyde {
                         // Review comments waiting for it have nowhere to go.
                         #[cfg(feature = "terminal")]
                         this.agents.feedback.remove(&path);
-                        // …and nothing was handed over on its PR after all: offer it again.
+                        // …and nothing was handed over on its PR after all: offer it again (a
+                        // watched one is tried again by itself).
                         if let WtSource::Pr(n) = source {
                             let key = kyde_config::agents::pr_key(&space, n);
-                            if this.agents.cfg.pr_acted.remove(&key).is_some() {
+                            if let Some(p) = this.agents.cfg.pr_acted.get_mut(&key) {
+                                p.reviewed_head.clear();
+                                p.comments_at.clear();
+                                if !p.follow {
+                                    this.agents.cfg.pr_acted.remove(&key);
+                                }
                                 this.agents_save(cx);
                             }
                         }
@@ -1712,16 +1733,19 @@ impl Kyde {
             tab: clip(&format!("#{n} {}", issue.title), 36),
             origin: format!("#{n} {}", issue.title),
             doing: format!("Setting up #{n}: {}", issue.title),
+            focus: true,
         };
         self.agents_create_worktree(space, folder, WtSource::NewBranch(branch), Some(start), cx);
     }
 
     /// One click on a PR: open its worktree if there is one, else check it out into a
-    /// `pr-<n>` worktree and start the agent on a review.
+    /// `pr-<n>` worktree and start the agent on a review. `focus`: take you to it (else it
+    /// starts out of sight — Kyde following up by itself).
     fn agents_start_review(
         &mut self,
         space: PathBuf,
         pr: kyde_git::github::PullRequest,
+        focus: bool,
         cx: &mut Context<Self>,
     ) {
         let state = self.agents_review_state(&space, &pr);
@@ -1739,7 +1763,7 @@ impl Kyde {
             }
             // Reviewed before: pull the PR's latest commits in, then a fresh pass.
             ReviewState::Done(wt) => {
-                self.agents_rereview(wt, pr, cx);
+                self.agents_rereview(wt, pr, focus, cx);
                 return;
             }
             ReviewState::None => {}
@@ -1752,6 +1776,7 @@ impl Kyde {
             tab: format!("Review #{n}"),
             origin: format!("Review #{n}: {}", pr.title),
             doing: format!("Setting up a review of #{n}: {}", pr.title),
+            focus,
         };
         self.agents_create_worktree(space, format!("pr-{n}"), WtSource::Pr(n), Some(start), cx);
     }
@@ -1815,9 +1840,12 @@ impl Kyde {
         &mut self,
         wt: PathBuf,
         pr: kyde_git::github::PullRequest,
+        focus: bool,
         cx: &mut Context<Self>,
     ) {
-        self.agents.side_tab = SideTab::Code;
+        if focus {
+            self.agents.side_tab = SideTab::Code;
+        }
         self.agents.note = Some(format!("Updating #{} for a re-review…", pr.number));
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -1851,7 +1879,9 @@ impl Kyde {
                 );
                 #[cfg(not(feature = "terminal"))]
                 let _ = prompt;
-                this.agents_select(wt, cx);
+                if focus {
+                    this.agents_select(wt, cx);
+                }
                 this.agents_refresh_branches(cx);
             })
             .ok();
@@ -3591,6 +3621,12 @@ impl Kyde {
         if self.mode == Mode::Agents {
             self.agents_refresh_gh_badges(cx);
         }
+        // Watched pull requests are followed up on wherever you are in Kyde (the view keeps
+        // them read above).
+        #[cfg(feature = "terminal")]
+        if self.mode != Mode::Agents && ticks.is_multiple_of(GH_EVERY_TICKS) {
+            self.agents_watch_prs(cx);
+        }
         // The Code tab's rows show their branch's CI.
         if self.mode == Mode::Agents && gh_tab == SideTab::Code {
             self.agents_refresh_row_ci(ticks, cx);
@@ -4402,54 +4438,190 @@ impl Kyde {
     /// the cheap checks first, the worktree lookups only for what they leave.
     #[cfg(feature = "terminal")]
     fn agents_bulk_each(&self, mut each: impl FnMut(&Path, &kyde_git::github::PrActivity, bool)) {
-        for space in &self.agents.cfg.spaces {
-            let space = &space.path;
-            if !self.agents.git_spaces.contains(space) || !self.agents_in_scope(space) {
+        let follow = self.agents.cfg.pr_follow;
+        for s in &self.agents.cfg.spaces {
+            // A watched project's are handed over as they come: none of them waits here.
+            if s.watch_prs
+                || !self.agents.git_spaces.contains(&s.path)
+                || !self.agents_in_scope(&s.path)
+            {
                 continue;
             }
-            let Some(list) = self.agents.pr_activity.get(space) else {
-                continue;
+            self.agents_bulk_each_in(&s.path, |space, a, comments, followed| {
+                // …nor does a watched pull request.
+                if !(follow && followed) {
+                    each(space, a, comments);
+                }
+            });
+        }
+    }
+
+    /// Everything with something new for an agent on project `space`'s PRs, watched or not,
+    /// whatever the lists are narrowed to: its project, the PR, whether it's comments to
+    /// action (else a review), and whether it's watched — handed over to be
+    /// ([`PrActed::follow`](kyde_config::agents::PrActed::follow)), or its project is.
+    #[cfg(feature = "terminal")]
+    fn agents_bulk_each_in(
+        &self,
+        space: &Path,
+        mut each: impl FnMut(&Path, &kyde_git::github::PrActivity, bool, bool),
+    ) {
+        let Some(list) = self.agents.pr_activity.get(space) else {
+            return;
+        };
+        let all = self.agents_space_watched(space);
+        for a in list {
+            let folder = || format!("pr-{}", a.pr.number);
+            let creating = !self.agents.creating.is_empty() && {
+                let folder = folder();
+                self.agents
+                    .creating
+                    .iter()
+                    .any(|c| c.space == *space && c.name == folder)
             };
-            for a in list {
-                let folder = || format!("pr-{}", a.pr.number);
-                let creating = !self.agents.creating.is_empty() && {
-                    let folder = folder();
-                    self.agents
-                        .creating
-                        .iter()
-                        .any(|c| c.space == *space && c.name == folder)
+            if creating {
+                continue;
+            }
+            let key = kyde_config::agents::pr_key(space, a.pr.number);
+            let acted = self.agents.cfg.pr_acted.get(&key);
+            let followed = all || acted.is_some_and(|p| p.follow);
+            // Another's, asked of you — or watched, asked or no longer.
+            if !a.mine && (a.asked || followed) {
+                let reviewed = acted.is_some_and(|p| p.reviewed_head == a.head_oid);
+                if !reviewed
+                    && !matches!(
+                        self.agents_review_state(space, &a.pr),
+                        ReviewState::InProgress(_)
+                    )
+                {
+                    each(space, a, false, followed);
+                }
+            }
+            // ISO 8601 stamps in one zone order as text; never actioned = "".
+            let seen = acted.map_or("", |p| p.comments_at.as_str());
+            if a.mine && a.unresolved > 0 && a.feedback_at.as_str() > seen {
+                let queued = !self.agents.feedback.is_empty() && {
+                    let wt = self
+                        .agents_pr_worktree(space, &a.pr)
+                        .unwrap_or_else(|| kyde_config::agents::worktree_path(space, &folder()));
+                    self.agents.feedback.contains_key(&wt)
                 };
-                if creating {
-                    continue;
-                }
-                let key = kyde_config::agents::pr_key(space, a.pr.number);
-                let acted = self.agents.cfg.pr_acted.get(&key);
-                if !a.mine && a.asked {
-                    let reviewed = acted.is_some_and(|p| p.reviewed_head == a.head_oid);
-                    if !reviewed
-                        && !matches!(
-                            self.agents_review_state(space, &a.pr),
-                            ReviewState::InProgress(_)
-                        )
-                    {
-                        each(space, a, false);
-                    }
-                }
-                // ISO 8601 stamps in one zone order as text; never actioned = "".
-                let seen = acted.map_or("", |p| p.comments_at.as_str());
-                if a.mine && a.unresolved > 0 && a.feedback_at.as_str() > seen {
-                    let queued = !self.agents.feedback.is_empty() && {
-                        let wt = self.agents_pr_worktree(space, &a.pr).unwrap_or_else(|| {
-                            kyde_config::agents::worktree_path(space, &folder())
-                        });
-                        self.agents.feedback.contains_key(&wt)
-                    };
-                    if !queued {
-                        each(space, a, true);
-                    }
+                if !queued {
+                    each(space, a, true, followed);
                 }
             }
         }
+    }
+
+    /// A project's Watch Pull Requests: on, every PR of its with something new for an agent
+    /// is handed over as Kyde sees it — what's there now at once, then as GitHub is re-read.
+    #[cfg(feature = "terminal")]
+    pub(crate) fn agents_toggle_watch_prs(&mut self, space: &Path, cx: &mut Context<Self>) {
+        let Some(s) = self.agents.cfg.spaces.iter_mut().find(|s| s.path == space) else {
+            return;
+        };
+        s.watch_prs = !s.watch_prs;
+        let on = s.watch_prs;
+        self.agents_save(cx);
+        if on {
+            self.agents_follow_up(space, cx);
+            // …and whatever's newer than the last read (no `gh` from a test run).
+            if !cfg!(test) {
+                self.agents.pr_activity_at.remove(space);
+                self.agents_fetch_pr_activity(space.to_path_buf(), cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Out of the Agents view, read where the projects with watched pull requests (or watched
+    /// as a whole) stand, at most every `PR_ACTIVITY_EVERY`, so
+    /// [`agents_follow_up`](Self::agents_follow_up) still hears of what's new.
+    #[cfg(feature = "terminal")]
+    fn agents_watch_prs(&mut self, cx: &mut Context<Self>) {
+        // No `gh` from a test run.
+        if cfg!(test) {
+            return;
+        }
+        let follow = self.agents.cfg.pr_follow;
+        let watched: Vec<PathBuf> = self
+            .agents
+            .cfg
+            .spaces
+            .iter()
+            .filter(|s| self.agents.git_spaces.contains(&s.path))
+            .filter(|s| {
+                let prefix = format!("{}#", s.path.display());
+                s.watch_prs
+                    || (follow
+                        && self
+                            .agents
+                            .cfg
+                            .pr_acted
+                            .iter()
+                            .any(|(k, a)| a.follow && k.starts_with(&prefix)))
+            })
+            .map(|s| s.path.clone())
+            .collect();
+        for space in watched {
+            self.agents_fetch_pr_activity(space, cx);
+        }
+    }
+
+    /// What [`agents_follow_up`](Self::agents_follow_up) hands over on `space`: (to review,
+    /// to action comments on) — what's new on all its PRs when the project is watched, else
+    /// on the ones handed over to be watched while "keep watching" is on. Never what the
+    /// bulk window offers.
+    #[cfg(feature = "terminal")]
+    pub(crate) fn agents_follow_up_targets(&self, space: &Path) -> (Vec<PrJob>, Vec<PrJob>) {
+        let (mut review, mut comments): (Vec<PrJob>, Vec<PrJob>) = (Vec::new(), Vec::new());
+        // A watched project's are all watched; else "keep watching" must still be on.
+        let on = self.agents_space_watched(space) || self.agents.cfg.pr_follow;
+        if !on || !self.agents.git_spaces.contains(space) {
+            return (review, comments);
+        }
+        self.agents_bulk_each_in(space, |space, a, c, followed| {
+            if followed {
+                let job = (space.to_path_buf(), a.clone());
+                if c {
+                    comments.push(job);
+                } else {
+                    review.push(job);
+                }
+            }
+        });
+        (review, comments)
+    }
+
+    /// Follow up on `space`'s watched pull requests by itself — all of them in a watched
+    /// project, else each handed over from the Pull Requests window with "keep watching" on
+    /// (while it still is): a review of new commits, the agent on new comments, out of sight.
+    #[cfg(feature = "terminal")]
+    fn agents_follow_up(&mut self, space: &Path, cx: &mut Context<Self>) {
+        let (review, comments) = self.agents_follow_up_targets(space);
+        if review.is_empty() && comments.is_empty() {
+            return;
+        }
+        let mut what: Vec<String> = review
+            .iter()
+            .map(|(_, a)| format!("reviewing #{}", a.pr.number))
+            .collect();
+        what.extend(
+            comments
+                .iter()
+                .map(|(_, a)| format!("acting on new comments on #{}", a.pr.number)),
+        );
+        for (space, a) in review {
+            self.agents_start_review(space, a.pr, false, cx);
+        }
+        // Noted at once (not once the threads are read, as the window does), so a re-read
+        // landing meanwhile doesn't hand them over twice.
+        for (space, a) in &comments {
+            self.agents_note_acted(space, a.pr.number, true, a.feedback_at.clone(), cx);
+        }
+        self.agents_bulk_action_comments(comments, cx);
+        self.agents.note = Some(format!("Following up: {}", what.join(", ")));
+        cx.notify();
     }
 
     /// Note that an agent was handed PR `n`'s code as it stands (`comments`: its review
@@ -4520,14 +4692,18 @@ impl Kyde {
         self.agents
             .pr_activity_at
             .insert(space.clone(), Instant::now());
+        let watched = self.agents_watched_prs(&space);
         cx.spawn(async move |this, cx| {
             let dir = space.clone();
             let r = cx
                 .background_executor()
-                .spawn(async move { kyde_git::github::pr_activity(&dir) })
+                .spawn(async move { kyde_git::github::pr_activity(&dir, &watched) })
                 .await;
             this.update(cx, |this, cx| match r {
-                Ok(list) => this.agents_set_pr_activity(space, list, cx),
+                Ok((list, gone)) => {
+                    this.agents_drop_prs(&space, &gone, cx);
+                    this.agents_set_pr_activity(space, list, cx);
+                }
                 Err(_) =>
                 {
                     #[cfg(feature = "terminal")]
@@ -4541,33 +4717,106 @@ impl Kyde {
         .detach();
     }
 
-    /// `space`'s open PRs as they stand for you are in: keep them, and forget what was acted
-    /// on for the ones no longer among them — closed, or your review no longer asked for, so
-    /// a fresh request offers it again (only when the whole list came back: each search is
-    /// capped).
+    /// Whether project `space` is watched as a whole (Watch Pull Requests).
+    fn agents_space_watched(&self, space: &Path) -> bool {
+        self.agents
+            .cfg
+            .spaces
+            .iter()
+            .any(|s| s.path == space && s.watch_prs)
+    }
+
+    /// The numbers of `space`'s watched PRs that were handed over — each handed over to be
+    /// watched, or every one in a watched project. Read each time by number, so one stays
+    /// followed once your review's no longer asked for, and goes once it's merged.
+    pub(crate) fn agents_watched_prs(&self, space: &Path) -> Vec<u64> {
+        let all = self.agents_space_watched(space);
+        let prefix = kyde_config::agents::pr_key(space, 0);
+        let prefix = prefix.trim_end_matches('0');
+        self.agents
+            .cfg
+            .pr_acted
+            .iter()
+            .filter(|(_, a)| all || a.follow)
+            .filter_map(|(k, _)| k.strip_prefix(prefix)?.parse().ok())
+            .collect()
+    }
+
+    /// Drop all Kyde holds for `space`'s PRs `numbers` (merged, closed, gone): what was acted
+    /// on, its watch, comments still queued for its agent.
+    pub(crate) fn agents_drop_prs(
+        &mut self,
+        space: &Path,
+        numbers: &[u64],
+        cx: &mut Context<Self>,
+    ) {
+        if numbers.is_empty() {
+            return;
+        }
+        let mut changed = false;
+        for &n in numbers {
+            changed |= self
+                .agents
+                .cfg
+                .pr_acted
+                .remove(&kyde_config::agents::pr_key(space, n))
+                .is_some();
+        }
+        if changed {
+            self.agents_save(cx);
+        }
+        #[cfg(feature = "terminal")]
+        self.agents
+            .feedback
+            .retain(|_, f| f.space != space || !numbers.contains(&f.pr.number));
+    }
+
+    /// `space`'s open PRs as they stand for you are in: keep them, and drop all Kyde holds
+    /// for the ones no longer among them — merged, closed, or your review no longer asked
+    /// for: what was acted on (a fresh request offers it again), comments still queued for
+    /// its agent. Only when no search came back full (each is capped), so a PR past the cap
+    /// isn't taken for gone; and never a watched one, which is asked about by number and
+    /// goes once it's merged or closed ([`agents_drop_prs`](Self::agents_drop_prs)).
     pub(crate) fn agents_set_pr_activity(
         &mut self,
         space: PathBuf,
         list: Vec<kyde_git::github::PrActivity>,
         cx: &mut Context<Self>,
     ) {
-        if list.len() < PR_ACTIVITY_CAP {
-            let open: std::collections::HashSet<String> = list
-                .iter()
-                .map(|a| kyde_config::agents::pr_key(&space, a.pr.number))
-                .collect();
+        let mine = list.iter().filter(|a| a.mine).count();
+        let asked = list.iter().filter(|a| a.asked).count();
+        if mine < PR_ACTIVITY_CAP && asked < PR_ACTIVITY_CAP {
+            let open: std::collections::HashSet<u64> = list.iter().map(|a| a.pr.number).collect();
             let prefix = kyde_config::agents::pr_key(&space, 0);
             let prefix = prefix.trim_end_matches('0');
+            let all = self.agents_space_watched(&space);
             let before = self.agents.cfg.pr_acted.len();
-            self.agents
-                .cfg
-                .pr_acted
-                .retain(|k, _| !k.starts_with(prefix) || open.contains(k));
+            self.agents.cfg.pr_acted.retain(|k, a| {
+                all || a.follow
+                    || k.strip_prefix(prefix)
+                        .and_then(|n| n.parse().ok())
+                        .is_none_or(|n| open.contains(&n))
+            });
             if self.agents.cfg.pr_acted.len() != before {
                 self.agents_save(cx);
             }
+            #[cfg(feature = "terminal")]
+            {
+                let acted = &self.agents.cfg.pr_acted;
+                self.agents.feedback.retain(|_, f| {
+                    f.space != space
+                        || all
+                        || open.contains(&f.pr.number)
+                        || acted
+                            .get(&kyde_config::agents::pr_key(&space, f.pr.number))
+                            .is_some_and(|a| a.follow)
+                });
+            }
         }
         self.agents.pr_activity.insert(space.clone(), list);
+        // Watched ones first, so the window doesn't offer what's being handed over anyway.
+        #[cfg(feature = "terminal")]
+        self.agents_follow_up(&space, cx);
         // Read again for the bulk window: it shows what came back (unticked rows stay so).
         #[cfg(feature = "terminal")]
         if self.agents.bulk_checking.remove(&space) && self.bulk_prs_win.is_some() {
@@ -4690,7 +4939,7 @@ impl Kyde {
             .len()
             .max(1);
         #[allow(clippy::cast_precision_loss)]
-        let h = (230.0 + rows as f32 * 46.0 + projects as f32 * 32.0).min(560.0);
+        let h = (280.0 + rows as f32 * 46.0 + projects as f32 * 32.0).min(600.0);
         self.open_modal_window(ModalKind::BulkPrs, "Pull Requests", 560.0, h, cx);
     }
 
@@ -4754,8 +5003,15 @@ impl Kyde {
         self.agents.bulk = BulkTargets::default();
         self.agents.bulk_skip.clear();
         self.close_modal_window(ModalKind::BulkPrs, cx);
+        // Watched from now on, or not, as the window's "keep watching" says.
+        let follow = self.agents.cfg.pr_follow;
+        for (space, a) in review.iter().chain(&comments) {
+            let key = kyde_config::agents::pr_key(space, a.pr.number);
+            self.agents.cfg.pr_acted.entry(key).or_default().follow = follow;
+        }
+        self.agents_save(cx);
         for (space, a) in review {
-            self.agents_start_review(space, a.pr, cx);
+            self.agents_start_review(space, a.pr, true, cx);
         }
         self.agents_bulk_action_comments(comments, cx);
     }
@@ -5009,6 +5265,25 @@ impl Kyde {
         };
         let picked = review.len() + comments.len();
         let (checking, rows_empty) = (!self.agents.bulk_checking.is_empty(), rows.is_empty());
+        let follow = cleanup_row(
+            "bulk-follow".into(),
+            self.agents.cfg.pr_follow,
+            "Keep watching them".into(),
+            "",
+            "Instead of coming back here, new commits get re-reviewed and new comments acted on \
+             by themselves."
+                .into(),
+            false,
+        )
+        .debug_selector(|| "bulk-follow".into())
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _e, _w, cx| {
+                this.agents.cfg.pr_follow = !this.agents.cfg.pr_follow;
+                this.agents_save(cx);
+                cx.notify();
+            }),
+        );
         div()
             .size_full()
             .flex()
@@ -5044,6 +5319,7 @@ impl Kyde {
                     })
                     .children(rows),
             )
+            .child(follow)
             .child(
                 ui::modal_footer()
                     .items_center()
@@ -5282,6 +5558,7 @@ impl Kyde {
                 tab,
                 origin: format!("Comments on #{n}: {}", pr.title),
                 doing: format!("Setting up #{n} to act on its review comments"),
+                focus: clicked,
             };
             self.agents_create_worktree(space, format!("pr-{n}"), WtSource::Pr(n), Some(start), cx);
             return;
@@ -6220,6 +6497,18 @@ impl Kyde {
         let mut out: Vec<MenuEntry> = Vec::new();
         if self.agents.git_spaces.contains(&s.path) {
             out = Self::agents_gh_entries(space, None);
+            #[cfg(feature = "terminal")]
+            {
+                let p = space.to_path_buf();
+                let label = if s.watch_prs {
+                    "✓ Watch Pull Requests"
+                } else {
+                    "Watch Pull Requests"
+                };
+                out.push(MenuEntry::item(label, move |this, _w, cx| {
+                    this.agents_toggle_watch_prs(&p, cx);
+                }));
+            }
             out.push(MenuEntry::Divider);
         }
         // Scratch is never in a group: it stays at the bottom.
@@ -7587,7 +7876,7 @@ impl Kyde {
                             self.agents_action_label(space, &folder, open, "Review")
                         }
                     }),
-                    move |this, cx| this.agents_start_review(sp.clone(), it.clone(), cx),
+                    move |this, cx| this.agents_start_review(sp.clone(), it.clone(), true, cx),
                     move |this, cx| this.agents_select_gh(sel_space.clone(), SideTab::Prs, n, cx),
                     cx,
                 )
@@ -8110,7 +8399,7 @@ impl Kyde {
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, _e, _w, cx| {
-                                this.agents_start_review(sp.clone(), pr.clone(), cx);
+                                this.agents_start_review(sp.clone(), pr.clone(), true, cx);
                             }),
                         )
                         .into_any_element()

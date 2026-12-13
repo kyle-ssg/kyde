@@ -52,6 +52,7 @@ pub fn menu_icon(label: &str) -> Option<&'static str> {
         "Issues" => "icons/circle-dot.svg",
         "Pull Requests" => "icons/git-pull-request.svg",
         "CI" => "icons/circle-play.svg",
+        "Watch Pull Requests" => "icons/eye.svg",
         "New Group" => "icons/folder-plus.svg",
         "Add Project" => "icons/plus.svg",
         "Continue Cloud Session" => "icons/cloud.svg",

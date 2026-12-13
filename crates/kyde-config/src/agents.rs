@@ -35,6 +35,11 @@ pub struct Space {
     /// groups).
     #[serde(default)]
     pub group: Option<u32>,
+    /// Watch its pull requests: each one assigned to you or with your review asked for is
+    /// reviewed (again on new commits), and new comments on your own are actioned, as soon as
+    /// Kyde sees them — none of it waits to be handed over.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub watch_prs: bool,
 }
 
 /// A named group of spaces in the sidebar ("Work", "Personal"): it folds away and drags as
@@ -217,6 +222,11 @@ pub struct AgentsCfg {
     /// the bulk button offers it again only once there's something new.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub pr_acted: std::collections::BTreeMap<String, PrActed>,
+    /// Keep watching the pull requests handed over from the Pull Requests window with this on
+    /// ([`PrActed::follow`]): their new commits get re-reviewed, and new comments on your own
+    /// get actioned, without asking. Off: they wait in the window, as the rest do.
+    #[serde(default = "yes")]
+    pub pr_follow: bool,
 }
 
 /// What was last handed to an agent on one pull request.
@@ -229,6 +239,10 @@ pub struct PrActed {
     /// empty: never actioned).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub comments_at: String,
+    /// Handed over from the Pull Requests window with "keep watching" ticked: while
+    /// [`AgentsCfg::pr_follow`] is on, what's new on it is handed over by itself.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub follow: bool,
 }
 
 /// [`AgentsCfg::pr_acted`]'s key for pull request `number` in project `space`.
@@ -395,6 +409,7 @@ impl Default for AgentsCfg {
             review_prompt: String::new(),
             rereview_prompt: String::new(),
             pr_acted: std::collections::BTreeMap::new(),
+            pr_follow: true,
         }
     }
 }
