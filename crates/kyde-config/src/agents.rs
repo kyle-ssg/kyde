@@ -264,21 +264,30 @@ without asking me what to do. Read the issue and its discussion with `gh issue v
 is straightforward, implement it, add focused tests and run them. If it's big or unclear, use \
 plan mode and give me an implementation plan to approve before coding.";
 
-/// The standard prompt a pull request's review agent starts with.
+/// The standard prompt a pull request's review agent starts with: find, then verify, then a
+/// TL;DR of what's outstanding before the detail.
 pub const REVIEW_PROMPT: &str = "Review pull request #{number}: {title} by {author} ({url}). \
 You're in a worktree on its branch ({branch}, into {base}). Read the description and \
-discussion with `gh pr view {number} --comments` and the change with `gh pr diff {number}`, \
-then review it: 1) correctness bugs, 2) security and data risks, 3) missing or weak tests, 4) \
-clarity and maintainability. Cite file:line for each finding and say how sure you are; skip \
-nitpicks. End with a verdict: approve, approve with nits, or request changes. Don't push, \
-comment on GitHub, or change code unless I ask.";
+discussion with `gh pr view {number} --comments`, the change with `gh pr diff {number}`, and \
+the repo's own rules where it has them (CLAUDE.md, AGENTS.md, REVIEW.md or review.md). First \
+find candidates: bugs that would break existing behaviour or production, security risks, and \
+changes that stray from what the PR says it does or from those rules. Then verify each one \
+against the code (trace the callers, check the tests) and drop any that isn't real or doesn't \
+matter; skip style and nitpicks. Start your answer with a TL;DR: the verdict (approve, approve \
+with nits, or request changes) and each outstanding issue in one line. Then the detail for \
+each: file:line, why it matters, and how sure you are. Don't push, comment on GitHub, or change \
+code unless I ask.";
 
 /// The standard prompt for reviewing a pull request again.
 pub const REREVIEW_PROMPT: &str = "Re-review pull request #{number}: {title} by {author} \
 ({url}). You reviewed it before and the worktree now has its latest commits. Read `gh pr view \
-{number} --comments` and `gh pr diff {number}`; focus on what changed since your last review \
-and whether the earlier feedback was addressed — correctness bugs first. End with a verdict. \
-Don't push, comment on GitHub, or change code unless I ask.";
+{number} --comments`, `gh pr diff {number}`, and the repo's own rules where it has them \
+(CLAUDE.md, AGENTS.md, REVIEW.md or review.md). Focus on what changed since your last review: \
+whether each earlier finding was addressed, and whether the new code brings bugs that would \
+break existing behaviour or production, security risks, or drift from what the PR says it does \
+or from those rules. Verify each candidate against the code before you report it; skip style \
+and nitpicks. Start with a TL;DR: the verdict and each issue still outstanding in one line. \
+Then the detail, with file:line. Don't push, comment on GitHub, or change code unless I ask.";
 
 /// `template` with each `{key}` replaced by its value (unknown placeholders are left as is).
 ///

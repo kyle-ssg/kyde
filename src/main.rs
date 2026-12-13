@@ -1603,7 +1603,10 @@ struct AgentsView {
     /// The Clean Up window's ticked stopped background agents, by id.
     #[cfg(feature = "terminal")]
     cleanup_subs: std::collections::HashSet<String>,
-    /// The bulk pull-request window's list, as it stood when the window opened.
+    /// The Pull Requests screen is up, in place of the main pane (its Done goes back).
+    #[cfg(feature = "terminal")]
+    prs_screen: bool,
+    /// The Pull Requests screen's list of what's new, as it stood when the screen opened.
     #[cfg(feature = "terminal")]
     bulk: BulkTargets,
     /// Its rows unticked: (Action comments rather than Review, project, PR number).
@@ -2217,6 +2220,8 @@ impl AgentsView {
             cleanup_tabs: std::collections::HashSet::new(),
             #[cfg(feature = "terminal")]
             cleanup_subs: std::collections::HashSet::new(),
+            #[cfg(feature = "terminal")]
+            prs_screen: false,
             #[cfg(feature = "terminal")]
             bulk: BulkTargets::default(),
             #[cfg(feature = "terminal")]
@@ -2907,7 +2912,6 @@ struct Kyde {
     cleanup_win: Option<gpui::WindowHandle<ModalWindow>>,
     /// Agents view: the "Close tab?" confirmation window.
     close_tabs_win: Option<gpui::WindowHandle<ModalWindow>>,
-    bulk_prs_win: Option<gpui::WindowHandle<ModalWindow>>,
     /// "What's New" changelog — a native modal window mirroring GitHub Releases (issue #71).
     changelog_win: Option<gpui::WindowHandle<ModalWindow>>,
     /// Its state: the fetched release list, the selected row, and the markdown pane.
@@ -3075,10 +3079,6 @@ enum ModalKind {
     /// An agent tab's scrollback in an editor (search it, copy from it).
     #[cfg_attr(not(feature = "terminal"), allow(dead_code))]
     Scrollback,
-    /// Agents view, Pull Requests: every PR worth an agent, ticked — one click reviews the
-    /// unreviewed and actions the unresolved comments.
-    #[cfg_attr(not(feature = "terminal"), allow(dead_code))]
-    BulkPrs,
 }
 
 /// Changelog-window state (issue #71): the GitHub release list, which one is showing, and
@@ -3332,7 +3332,6 @@ impl Render for ModalWindow {
             ModalKind::Cleanup => k.render_cleanup_body(kcx),
             ModalKind::CloseTabs => k.render_close_tabs_body(kcx),
             ModalKind::Scrollback => k.render_scrollback_body(kcx),
-            ModalKind::BulkPrs => k.render_bulk_prs_body(kcx),
         });
         // ⌘F over a pane here: the body floats the find bar over its panes (`find_bar`).
         let host = FindHost::Modal(kind);
@@ -4592,11 +4591,15 @@ fn apply_shot(view: &mut Kyde, name: &str, window: &mut Window, cx: &mut Context
         // quick actions. `agents-actions` (the site's hero): the Actions palette open over it,
         // on glass with KYDE_SHOT_OWN_FINDER; KYDE_SHOT_QUERY types into it. `agents-bulk`
         // (manual, validation): KYDE_SHOT_PROJECTS (`:`-separated git repos, no remote) as more
-        // projects, made-up PRs for each, and the bulk PR window open — the first project
-        // with a row unticked, the last folded.
+        // projects, made-up PRs for each, and the Pull Requests screen up — the first project
+        // with a row unticked, the last folded. `agents-watch-menu` (manual, validation): the
+        // same projects, the first watched, its `…` menu open. `agents-watching` (manual,
+        // validation): the Pull Requests screen with the second project watched and three PRs
+        // handed over to be watched.
         #[cfg(feature = "terminal")]
         "agents" | "agents-background" | "agents-code" | "agents-groups" | "agents-add"
-        | "agents-model" | "agents-actions" | "agents-bulk" => {
+        | "agents-model" | "agents-actions" | "agents-bulk" | "agents-watch-menu"
+        | "agents-watching" => {
             // Real paths, as git lists them (a symlinked fixture dir would show twice).
             let real = |p: PathBuf| p.canonicalize().unwrap_or(p);
             let root = std::env::var("KYDE_SHOT_REPO")
@@ -4761,7 +4764,10 @@ fn apply_shot(view: &mut Kyde, name: &str, window: &mut Window, cx: &mut Context
                 view.agents.sub_shown = std::env::var("KYDE_SHOT_SUB").ok();
                 view.agents_select(there.clone(), cx);
             }
-            if name == "agents-bulk" {
+            if matches!(
+                name,
+                "agents-bulk" | "agents-watch-menu" | "agents-watching"
+            ) {
                 use kyde_git::github::{PrActivity, PullRequest};
                 let first = view.agents.cfg.spaces[0].path.clone();
                 let more: Vec<PathBuf> = std::env::var("KYDE_SHOT_PROJECTS")
@@ -4842,10 +4848,49 @@ fn apply_shot(view: &mut Kyde, name: &str, window: &mut Window, cx: &mut Context
                         .pr_activity
                         .insert(space, list.into_iter().map(pr).collect());
                 }
-                view.agents_bulk_open(cx);
-                view.agents.bulk_skip.insert((false, first, 308));
-                if let Some(last) = view.agents.cfg.spaces.last() {
-                    view.agents.bulk_folded.insert(last.path.clone());
+                let spaces: Vec<PathBuf> = view
+                    .agents
+                    .cfg
+                    .spaces
+                    .iter()
+                    .filter(|s| !s.scratch)
+                    .map(|s| s.path.clone())
+                    .collect();
+                match name {
+                    "agents-watch-menu" => {
+                        view.agents.cfg.spaces[0].watch_prs = true;
+                        view.open_menu(
+                            gpui::point(px(150.0), px(110.0)),
+                            MenuTarget::AgentSpace(first),
+                            cx,
+                        );
+                    }
+                    "agents-watching" => {
+                        if let Some(s) = view
+                            .agents
+                            .cfg
+                            .spaces
+                            .iter_mut()
+                            .find(|s| Some(&s.path) == spaces.get(1))
+                        {
+                            s.watch_prs = true;
+                        }
+                        for (space, n) in [(&spaces[0], 312), (&spaces[0], 305)]
+                            .into_iter()
+                            .chain(spaces.get(2).map(|s| (s, 41)))
+                        {
+                            let key = kyde_config::agents::pr_key(space, n);
+                            view.agents.cfg.pr_acted.entry(key).or_default().follow = true;
+                        }
+                        view.agents_bulk_open(cx);
+                    }
+                    _ => {
+                        view.agents_bulk_open(cx);
+                        view.agents.bulk_skip.insert((false, first, 308));
+                        if let Some(last) = view.agents.cfg.spaces.last() {
+                            view.agents.bulk_folded.insert(last.path.clone());
+                        }
+                    }
                 }
             }
             // The first worktree's code, its title-bar crumb naming it — KYDE_SHOT_WT_MENU: with
@@ -8790,7 +8835,7 @@ mod gpui_smoke_tests {
         vcx.run_until_parked();
         handle
             .update(&mut vcx, |k, _w, cx| {
-                assert!(k.bulk_prs_win.is_some(), "it opens a window");
+                assert!(k.agents.prs_screen, "it opens the Pull Requests screen");
                 let (review, comments) = k.agents_bulk_ticked();
                 assert_eq!((review.len(), comments.len()), (2, 1), "all ticked");
                 // A project's checkbox: some unticked → tick them all; all ticked → untick

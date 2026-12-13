@@ -1073,6 +1073,11 @@ impl Kyde {
 
     /// Show worktree `wt`; a worktree with no live tab starts its first agent tab.
     pub(crate) fn agents_select(&mut self, wt: PathBuf, cx: &mut Context<Self>) {
+        // Off the Pull Requests screen, to what you picked.
+        #[cfg(feature = "terminal")]
+        {
+            self.agents.prs_screen = false;
+        }
         self.agents_reveal(&wt);
         self.agents.selected = Some(wt.clone());
         if self.agents.cfg.selected.as_ref() != Some(&wt) {
@@ -1313,6 +1318,10 @@ impl Kyde {
 
     /// Switch the sidebar list; Issues / Pull Requests load their project's list if needed.
     pub(crate) fn agents_show_tab(&mut self, tab: SideTab, cx: &mut Context<Self>) {
+        #[cfg(feature = "terminal")]
+        {
+            self.agents.prs_screen = false;
+        }
         self.agents.side_tab = tab;
         if tab == SideTab::Code {
             self.agents.gh_scope = None;
@@ -4513,9 +4522,84 @@ impl Kyde {
         }
     }
 
+    /// Every watched pull request: (project, number) — each handed over to be watched, and
+    /// in a watched project every one of its with something for you (another's asked of you,
+    /// your own with unresolved threads), in project order.
+    #[cfg(feature = "terminal")]
+    pub(crate) fn agents_watched_list(&self) -> Vec<(PathBuf, u64)> {
+        let mut out = Vec::new();
+        for s in self.agents.cfg.spaces.iter().filter(|s| !s.scratch) {
+            let mut ns = self.agents_watched_prs(&s.path);
+            if s.watch_prs {
+                ns.extend(
+                    self.agents
+                        .pr_activity
+                        .get(&s.path)
+                        .into_iter()
+                        .flatten()
+                        .filter(|a| a.asked || (a.mine && a.unresolved > 0))
+                        .map(|a| a.pr.number),
+                );
+            }
+            ns.sort_unstable();
+            ns.dedup();
+            out.extend(ns.into_iter().map(|n| (s.path.clone(), n)));
+        }
+        out
+    }
+
+    /// Where watched pull request `n` of `space` stands: what's outstanding on it, from the
+    /// last read of GitHub and what was handed over since.
+    #[cfg(feature = "terminal")]
+    pub(crate) fn agents_pr_outstanding(&self, space: &Path, n: u64) -> Outstanding {
+        let Some(a) = self
+            .agents
+            .pr_activity
+            .get(space)
+            .and_then(|l| l.iter().find(|a| a.pr.number == n))
+        else {
+            return Outstanding::Unread;
+        };
+        let acted = self
+            .agents
+            .cfg
+            .pr_acted
+            .get(&kyde_config::agents::pr_key(space, n));
+        if a.mine {
+            let seen = acted.map_or("", |p| p.comments_at.as_str());
+            return match a.unresolved {
+                0 => Outstanding::Clear,
+                k if a.feedback_at.as_str() > seen => Outstanding::NewComments(k),
+                k => Outstanding::Threads(k),
+            };
+        }
+        let reviewed = acted.map_or("", |p| p.reviewed_head.as_str());
+        match self.agents_review_state(space, &a.pr) {
+            ReviewState::InProgress(_) => Outstanding::Reviewing,
+            _ if reviewed == a.head_oid => Outstanding::Reviewed,
+            _ if reviewed.is_empty() => Outstanding::Unreviewed,
+            _ => Outstanding::NewCommits,
+        }
+    }
+
+    /// Stop watching the pull request [`pr_acted`](kyde_config::agents::AgentsCfg::pr_acted)
+    /// `key`: it waits in the Pull Requests window again when there's something new.
+    pub(crate) fn agents_unwatch_pr(&mut self, key: &str, cx: &mut Context<Self>) {
+        let Some(a) = self.agents.cfg.pr_acted.get_mut(key) else {
+            return;
+        };
+        a.follow = false;
+        if *a == kyde_config::agents::PrActed::default() {
+            self.agents.cfg.pr_acted.remove(key);
+        }
+        self.agents_save(cx);
+        #[cfg(feature = "terminal")]
+        self.agents_prs_relist();
+        cx.notify();
+    }
+
     /// A project's Watch Pull Requests: on, every PR of its with something new for an agent
     /// is handed over as Kyde sees it — what's there now at once, then as GitHub is re-read.
-    #[cfg(feature = "terminal")]
     pub(crate) fn agents_toggle_watch_prs(&mut self, space: &Path, cx: &mut Context<Self>) {
         let Some(s) = self.agents.cfg.spaces.iter_mut().find(|s| s.path == space) else {
             return;
@@ -4523,6 +4607,7 @@ impl Kyde {
         s.watch_prs = !s.watch_prs;
         let on = s.watch_prs;
         self.agents_save(cx);
+        #[cfg(feature = "terminal")]
         if on {
             self.agents_follow_up(space, cx);
             // …and whatever's newer than the last read (no `gh` from a test run).
@@ -4531,6 +4616,10 @@ impl Kyde {
                 self.agents_fetch_pr_activity(space.to_path_buf(), cx);
             }
         }
+        #[cfg(feature = "terminal")]
+        self.agents_prs_relist();
+        #[cfg(not(feature = "terminal"))]
+        let _ = on;
         cx.notify();
     }
 
@@ -4819,7 +4908,7 @@ impl Kyde {
         self.agents_follow_up(&space, cx);
         // Read again for the bulk window: it shows what came back (unticked rows stay so).
         #[cfg(feature = "terminal")]
-        if self.agents.bulk_checking.remove(&space) && self.bulk_prs_win.is_some() {
+        if self.agents.bulk_checking.remove(&space) && self.agents.prs_screen {
             self.agents.bulk = self.agents_bulk_targets();
         }
         #[cfg(feature = "terminal")]
@@ -4922,25 +5011,35 @@ impl Kyde {
         self.agents_refresh_gh(SideTab::Prs, true, cx);
     }
 
-    /// The bulk button: a window listing every PR worth an agent, all ticked — the list as
-    /// it stands now, so it holds still while you untick (but for a re-read the click asked
-    /// for, `agents_bulk_reread`).
+    /// The bulk button: the Pull Requests screen, in place of the main pane — every PR worth
+    /// an agent, all ticked (the list as it stands now, so it holds still while you untick,
+    /// but for a re-read the click asked for, `agents_bulk_reread`), and what's watched.
     #[cfg(feature = "terminal")]
     pub(crate) fn agents_bulk_open(&mut self, cx: &mut Context<Self>) {
         self.agents.bulk = self.agents_bulk_targets();
         self.agents.bulk_skip.clear();
         self.agents.bulk_folded.clear();
-        // Room for a couple at least: a re-read can bring some to an empty window.
-        let rows = (self.agents.bulk.review.len() + self.agents.bulk.comments.len()).max(2);
-        let projects = self
-            .agents
-            .bulk
-            .projects(&self.agents.cfg.spaces)
-            .len()
-            .max(1);
-        #[allow(clippy::cast_precision_loss)]
-        let h = (280.0 + rows as f32 * 46.0 + projects as f32 * 32.0).min(600.0);
-        self.open_modal_window(ModalKind::BulkPrs, "Pull Requests", 560.0, h, cx);
+        self.agents.prs_screen = true;
+        cx.notify();
+    }
+
+    /// The Pull Requests screen's Done (and its run): back to what was on screen.
+    #[cfg(feature = "terminal")]
+    pub(crate) fn agents_prs_close(&mut self, cx: &mut Context<Self>) {
+        self.agents.prs_screen = false;
+        self.agents.bulk = BulkTargets::default();
+        self.agents.bulk_skip.clear();
+        self.agents.focus_pending = true;
+        cx.notify();
+    }
+
+    /// What's watched changed with the Pull Requests screen up: what's new on it moves
+    /// between its lists (unticked rows stay so).
+    #[cfg(feature = "terminal")]
+    fn agents_prs_relist(&mut self) {
+        if self.agents.prs_screen {
+            self.agents.bulk = self.agents_bulk_targets();
+        }
     }
 
     /// The bulk window's rows for project `space`, as `bulk_skip` keys.
@@ -5000,10 +5099,8 @@ impl Kyde {
         if review.is_empty() && comments.is_empty() {
             return;
         }
-        self.agents.bulk = BulkTargets::default();
-        self.agents.bulk_skip.clear();
-        self.close_modal_window(ModalKind::BulkPrs, cx);
-        // Watched from now on, or not, as the window's "keep watching" says.
+        self.agents_prs_close(cx);
+        // Watched from now on, or not, as the screen's "keep watching" says.
         let follow = self.agents.cfg.pr_follow;
         for (space, a) in review.iter().chain(&comments) {
             let key = kyde_config::agents::pr_key(space, a.pr.number);
@@ -5059,10 +5156,11 @@ impl Kyde {
         }
     }
 
-    /// Body of the bulk pull-request window: the PRs grouped by project, each project
-    /// foldable with a select-all checkbox, every row ticked; one button does every ticked one.
+    /// The Pull Requests screen, in place of the main pane: what's new — the PRs grouped by
+    /// project, each project foldable with a select-all checkbox, every row ticked, one button
+    /// doing every ticked one — then what's watched; Done goes back.
     #[cfg(feature = "terminal")]
-    pub(crate) fn render_bulk_prs_body(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+    fn render_prs_screen(&mut self, ui: &'static str, cx: &mut Context<Self>) -> gpui::AnyElement {
         let t = theme::get();
         let fs = t.ui_font_size;
         let plural = |k: usize| if k == 1 { "" } else { "s" };
@@ -5247,13 +5345,9 @@ impl Kyde {
             let verb = if parts.is_empty() { "Action" } else { "action" };
             parts.push(format!("{verb} comments on {}", comments.len()));
         }
-        let cancel = btn_secondary("bulk-cancel", "Cancel").on_mouse_down(
+        let done = btn_secondary("prs-done", "Done").on_mouse_down(
             MouseButton::Left,
-            cx.listener(|this, _e, _w, cx| {
-                this.agents.bulk = BulkTargets::default();
-                this.agents.bulk_skip.clear();
-                this.close_modal_window(ModalKind::BulkPrs, cx);
-            }),
+            cx.listener(|this, _e, _w, cx| this.agents_prs_close(cx)),
         );
         let go = if parts.is_empty() {
             btn_primary_state("bulk-go", "Start agents", true)
@@ -5263,8 +5357,7 @@ impl Kyde {
                 cx.listener(|this, _e, _w, cx| this.agents_bulk_confirmed(cx)),
             )
         };
-        let picked = review.len() + comments.len();
-        let (checking, rows_empty) = (!self.agents.bulk_checking.is_empty(), rows.is_empty());
+        let checking = !self.agents.bulk_checking.is_empty();
         let follow = cleanup_row(
             "bulk-follow".into(),
             self.agents.cfg.pr_follow,
@@ -5281,49 +5374,82 @@ impl Kyde {
             cx.listener(|this, _e, _w, cx| {
                 this.agents.cfg.pr_follow = !this.agents.cfg.pr_follow;
                 this.agents_save(cx);
+                this.agents_prs_relist();
                 cx.notify();
             }),
         );
+        let heading = |label: &'static str| {
+            div()
+                .pt_3()
+                .text_size(px(fs + 2.0))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .child(label)
+        };
+        let note = |text: String| div().text_color(t.line_number).child(text);
         div()
-            .size_full()
             .flex()
             .flex_col()
-            .p_4()
-            .gap_2()
-            .font_family(theme::font::ui_family())
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .bg(t.main_bg)
+            .rounded(px(theme::ISLAND_RADIUS))
+            .overflow_hidden()
+            .font_family(ui)
             .text_size(px(fs))
             .text_color(t.text)
-            .child(div().text_color(t.line_number).child(format!(
-                "Each ticked pull request gets an agent in its own pr-<n> worktree: a review for \
-                 the ones you're asked to review, and the unresolved review threads on your own. \
-                 Once handed over, a pull request comes back here only when there's something \
-                 new — new commits to review, new comments to act on. {picked} ticked agent \
-                 job{}.",
-                plural(picked)
-            )))
             .child(
                 div()
-                    .id("bulk-list")
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .px_4()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(t.divider)
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(fs + 3.0))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child("Pull Requests"),
+                    )
+                    .child(done),
+            )
+            .child(
+                div()
+                    .id("prs-screen")
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
                     .flex()
                     .flex_col()
-                    .gap_0p5()
+                    .gap_1()
+                    .px_4()
+                    .pb_4()
+                    .child(heading("Something new"))
+                    .child(note(
+                        "Each ticked pull request gets an agent in its own pr-<n> worktree: a \
+                         review for the ones you're asked to review, the unresolved review \
+                         threads on your own."
+                            .into(),
+                    ))
                     .when(rows.is_empty(), |d| {
-                        d.child(div().text_color(t.line_number).child(if checking {
+                        d.child(div().py_1().text_color(t.line_number).child(if checking {
                             "Checking GitHub…"
                         } else {
-                            "Nothing to review or act on."
+                            "Nothing new to review or act on."
                         }))
                     })
-                    .children(rows),
+                    .children(rows)
+                    .child(follow)
+                    .children(self.render_prs_watching(cx)),
             )
-            .child(follow)
             .child(
-                ui::modal_footer()
+                ui::window_footer()
                     .items_center()
-                    .when(checking && !rows_empty, |d| {
+                    .when(checking, |d| {
                         d.child(
                             div()
                                 .flex_1()
@@ -5332,10 +5458,146 @@ impl Kyde {
                                 .child("Checking GitHub for anything newer…"),
                         )
                     })
-                    .child(cancel)
                     .child(go),
             )
             .into_any_element()
+    }
+
+    /// The Pull Requests screen's Watching part: the TL;DR of what's outstanding, each
+    /// project to watch as a whole, and every watched pull request with where it stands —
+    /// the ones handed over to be watched each with its Stop Watching.
+    #[cfg(feature = "terminal")]
+    fn render_prs_watching(&self, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
+        let t = theme::get();
+        let fs = t.ui_font_size;
+        let cfg = &self.agents.cfg;
+        let sub = |label: &'static str| {
+            div()
+                .pt_2()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .child(label)
+        };
+        let note = |text: &'static str| div().text_color(t.line_number).child(text);
+        let watched = self.agents_watched_list();
+        let outstanding: Vec<Outstanding> = watched
+            .iter()
+            .map(|(space, n)| self.agents_pr_outstanding(space, *n))
+            .collect();
+        let mut out: Vec<gpui::AnyElement> = vec![
+            div()
+                .pt_3()
+                .text_size(px(fs + 2.0))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .child("Watching")
+                .into_any_element(),
+            div()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .child(format!("TL;DR: {}", outstanding_tldr(&outstanding)))
+                .into_any_element(),
+            note(
+                "Handed to agents by themselves as soon as Kyde sees something new — they never \
+                 wait in the list above. Each is dropped once it's merged or closed.",
+            )
+            .into_any_element(),
+            sub("Projects").into_any_element(),
+            note(
+                "Every pull request assigned to you or with your review asked for, and the new \
+                 comments on your own.",
+            )
+            .into_any_element(),
+        ];
+        for s in cfg
+            .spaces
+            .iter()
+            .filter(|s| !s.scratch && self.agents.git_spaces.contains(&s.path))
+        {
+            let p = s.path.clone();
+            out.push(
+                div()
+                    .id(SharedString::from(format!(
+                        "watch-project-{}",
+                        s.path.display()
+                    )))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .py_0p5()
+                    .cursor_pointer()
+                    .child(crate::checkbox_box(s.watch_prs))
+                    .child(self.agents_space_name(s))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _e, _w, cx| this.agents_toggle_watch_prs(&p, cx)),
+                    )
+                    .into_any_element(),
+            );
+        }
+        out.push(sub("Pull requests").into_any_element());
+        if watched.is_empty() {
+            out.push(
+                note("None yet — tick Keep watching them above, or watch a project.")
+                    .into_any_element(),
+            );
+        }
+        for ((space, n), o) in watched.into_iter().zip(outstanding) {
+            let Some(s) = cfg.spaces.iter().find(|s| s.path == space) else {
+                continue;
+            };
+            let title = self
+                .agents
+                .pr_activity
+                .get(&space)
+                .and_then(|l| l.iter().find(|a| a.pr.number == n))
+                .map_or_else(|| format!("#{n}"), |a| format!("#{n} {}", a.pr.title));
+            let key = kyde_config::agents::pr_key(&space, n);
+            let own = cfg.pr_acted.get(&key).is_some_and(|a| a.follow);
+            let tint = if o.pending() { t.text } else { t.line_number };
+            let aside = if own {
+                btn_secondary(
+                    SharedString::from(format!("unwatch-{key}")),
+                    "Stop Watching",
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _e, _w, cx| this.agents_unwatch_pr(&key, cx)),
+                )
+                .into_any_element()
+            } else {
+                div()
+                    .flex_none()
+                    .text_size(px(fs - 1.0))
+                    .text_color(t.line_number)
+                    .child("with its project")
+                    .into_any_element()
+            };
+            out.push(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .py_0p5()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(div().truncate().child(title))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(fs - 1.0))
+                                    .text_color(tint)
+                                    .child(format!("{} · {}", self.agents_space_name(s), o.line())),
+                            ),
+                    )
+                    .child(aside)
+                    .into_any_element(),
+            );
+        }
+        out
     }
 
     /// Hand worktree `wt`'s queued feedback over if its agent can take it now: one that's
@@ -6680,12 +6942,37 @@ impl Kyde {
             .when(!hidden, |d| {
                 d.child(self.render_agents_sidebar(ui, cx)).child(divider)
             })
-            .child(if self.agents.side_tab == SideTab::Code {
+            .child(if self.agents_prs_screen() {
+                self.agents_render_prs_screen(ui, cx)
+            } else if self.agents.side_tab == SideTab::Code {
                 self.render_agents_main(ui, window, cx)
             } else {
                 self.render_agents_gh_detail(ui, cx)
             })
             .into_any_element()
+    }
+
+    /// Whether the Pull Requests screen is up (never without a terminal: no agents).
+    fn agents_prs_screen(&self) -> bool {
+        #[cfg(feature = "terminal")]
+        return self.agents.prs_screen;
+        #[cfg(not(feature = "terminal"))]
+        false
+    }
+
+    /// The Pull Requests screen ([`agents_prs_screen`](Self::agents_prs_screen) only).
+    fn agents_render_prs_screen(
+        &mut self,
+        ui: &'static str,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        #[cfg(feature = "terminal")]
+        return self.render_prs_screen(ui, cx);
+        #[cfg(not(feature = "terminal"))]
+        {
+            let _ = (ui, cx);
+            div().into_any_element()
+        }
     }
 
     /// The tab on screen is never "unseen", and never idle while you watch it.
@@ -11424,16 +11711,6 @@ impl Kyde {
         div().into_any_element()
     }
 
-    /// No terminal, no agents to hand PRs to.
-    #[cfg(not(feature = "terminal"))]
-    pub(crate) fn agents_bulk_confirmed(&mut self, _cx: &mut Context<Self>) {}
-
-    /// No terminal, no agents — the bulk window has nothing to list.
-    #[cfg(not(feature = "terminal"))]
-    pub(crate) fn render_bulk_prs_body(&mut self, _cx: &mut Context<Self>) -> gpui::AnyElement {
-        div().into_any_element()
-    }
-
     /// No terminal, no tabs to close.
     #[cfg(not(feature = "terminal"))]
     pub(crate) fn render_close_tabs_body(&mut self, _cx: &mut Context<Self>) -> gpui::AnyElement {
@@ -11700,6 +11977,94 @@ impl BulkTargets {
 }
 
 /// Where a pull request's review stands (see `agents_review_state`).
+/// What's outstanding on a watched pull request (the Pull Requests screen).
+#[cfg(feature = "terminal")]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Outstanding {
+    /// Its project's pull requests haven't been read yet.
+    Unread,
+    /// Another's, never reviewed: a review is next.
+    Unreviewed,
+    /// Another's, an agent reviewing it now.
+    Reviewing,
+    /// Another's, with commits since its last review: a re-review is next.
+    NewCommits,
+    /// Another's, reviewed at its latest commit.
+    Reviewed,
+    /// Yours: this many unresolved threads, with comments newer than the ones handed over.
+    NewComments(usize),
+    /// Yours: this many unresolved threads, all handed to its agent.
+    Threads(usize),
+    /// Yours, no unresolved threads.
+    Clear,
+}
+
+#[cfg(feature = "terminal")]
+impl Outstanding {
+    /// It in a few words.
+    pub(crate) fn line(self) -> String {
+        let threads = |k: usize| format!("{k} unresolved thread{}", if k == 1 { "" } else { "s" });
+        match self {
+            Self::Unread => "Not read from GitHub yet".into(),
+            Self::Unreviewed => "Not reviewed yet — a review is next".into(),
+            Self::Reviewing => "Being reviewed now".into(),
+            Self::NewCommits => "New commits since its review — a re-review is next".into(),
+            Self::Reviewed => "Reviewed at its latest commit — nothing new".into(),
+            Self::NewComments(k) => format!("{} — new comments, going to its agent", threads(k)),
+            Self::Threads(k) => format!("{} — handed to its agent", threads(k)),
+            Self::Clear => "Nothing outstanding".into(),
+        }
+    }
+
+    /// Whether there's anything for an agent (or you) on it still.
+    pub(crate) fn pending(self) -> bool {
+        !matches!(self, Self::Reviewed | Self::Clear)
+    }
+}
+
+/// The one-line TL;DR over every watched pull request's [`Outstanding`].
+#[cfg(feature = "terminal")]
+pub(crate) fn outstanding_tldr(all: &[Outstanding]) -> String {
+    if all.is_empty() {
+        return "Nothing watched.".into();
+    }
+    let count = |f: &dyn Fn(Outstanding) -> bool| all.iter().filter(|o| f(**o)).count();
+    let threads: usize = all
+        .iter()
+        .map(|o| match o {
+            Outstanding::NewComments(k) | Outstanding::Threads(k) => *k,
+            _ => 0,
+        })
+        .sum();
+    let parts: Vec<String> = [
+        (count(&|o| o == Outstanding::Reviewing), "being reviewed"),
+        (
+            count(&|o| matches!(o, Outstanding::Unreviewed | Outstanding::NewCommits)),
+            "to review next",
+        ),
+        (
+            count(&|o| matches!(o, Outstanding::NewComments(_))),
+            "with new comments",
+        ),
+        (threads, "unresolved threads on yours"),
+    ]
+    .into_iter()
+    .filter(|(k, _)| *k > 0)
+    .map(|(k, what)| format!("{k} {what}"))
+    .collect();
+    let quiet = all.iter().filter(|o| !o.pending()).count();
+    if parts.is_empty() {
+        format!("{} watched — nothing outstanding.", all.len())
+    } else {
+        let tail = if quiet > 0 {
+            format!(" · {quiet} with nothing outstanding")
+        } else {
+            String::new()
+        };
+        format!("{}{tail}.", parts.join(" · "))
+    }
+}
+
 enum ReviewState {
     /// No review worktree yet.
     None,
