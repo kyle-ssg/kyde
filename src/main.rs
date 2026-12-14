@@ -1472,6 +1472,10 @@ struct AgentsView {
     /// When each project's was last asked for (it's throttled).
     #[cfg(feature = "terminal")]
     pr_activity_at: std::collections::HashMap<PathBuf, std::time::Instant>,
+    /// When each project's last read came back, and why it failed if it did — what the
+    /// Something new screen says of a watched project.
+    #[cfg(feature = "terminal")]
+    pr_read: std::collections::HashMap<PathBuf, (std::time::Instant, Option<String>)>,
     /// The PRs (`pr_key`) already looked at for what was handed over before Kyde kept a
     /// record of it (`agents_recover_acted`) — once a run each.
     #[cfg(feature = "terminal")]
@@ -2170,6 +2174,8 @@ impl AgentsView {
             pr_activity: std::collections::HashMap::new(),
             #[cfg(feature = "terminal")]
             pr_activity_at: std::collections::HashMap::new(),
+            #[cfg(feature = "terminal")]
+            pr_read: std::collections::HashMap::new(),
             #[cfg(feature = "terminal")]
             pr_recovered: std::collections::HashSet::new(),
             issues: std::collections::HashMap::new(),
@@ -4626,8 +4632,8 @@ fn apply_shot(view: &mut Kyde, name: &str, window: &mut Window, cx: &mut Context
         // projects, made-up PRs for each, and the Pull Requests screen up — the first project
         // with a row unticked, the last folded. `agents-watch-menu` (manual, validation): the
         // same projects, the first watched, its `…` menu open. `agents-watching` (manual,
-        // validation): the Pull Requests screen with the second project watched and three PRs
-        // handed over to be watched. `agents-own-use` (manual, validation): the window of Kyde's
+        // validation): the Pull Requests screen with the second project watched — GitHub just
+        // checked, three hand-overs under it — and three PRs handed over to be watched. `agents-own-use` (manual, validation): the window of Kyde's
         // own Claude calls open, from the record in KYDE_AGENTS_DIR.
         #[cfg(feature = "terminal")]
         "agents" | "agents-background" | "agents-code" | "agents-groups" | "agents-add"
@@ -4917,6 +4923,40 @@ fn apply_shot(view: &mut Kyde, name: &str, window: &mut Window, cx: &mut Context
                         {
                             let key = kyde_config::agents::pr_key(space, n);
                             view.agents.cfg.pr_acted.entry(key).or_default().follow = true;
+                        }
+                        // What watching did there: GitHub checked, two PRs handed over.
+                        if let Some(watched) = spaces.get(1) {
+                            use kyde_config::agents::{Handover, HandoverKind};
+                            view.agents
+                                .pr_read
+                                .insert(watched.clone(), (std::time::Instant::now(), None));
+                            let now = crate::agents::now_secs();
+                            for (number, title, branch, what, mins) in [
+                                (
+                                    88,
+                                    "Pricing page: annual toggle",
+                                    "annual",
+                                    HandoverKind::Review,
+                                    95,
+                                ),
+                                (84, "Blog: RSS feed", "rss", HandoverKind::Comments(1), 41),
+                                (
+                                    88,
+                                    "Pricing page: annual toggle",
+                                    "annual",
+                                    HandoverKind::Rereview,
+                                    6,
+                                ),
+                            ] {
+                                view.agents.cfg.note_handover(Handover {
+                                    space: watched.clone(),
+                                    number,
+                                    title: title.into(),
+                                    branch: branch.into(),
+                                    what,
+                                    at: now - mins * 60,
+                                });
+                            }
                         }
                         view.agents_bulk_open(cx);
                     }
@@ -9070,6 +9110,99 @@ mod gpui_smoke_tests {
                 k.agents_drop_prs(&dir, &[1], cx);
                 assert!(!k.agents.cfg.pr_acted.contains_key(&key(1)));
                 assert_eq!(k.agents_watched_prs(&dir), vec![3, 4]);
+            })
+            .unwrap();
+    }
+
+    /// A watched project shows its work on the Something new screen: when GitHub was last
+    /// checked and what it found (or why it couldn't be), and what was handed to agents by
+    /// itself.
+    #[cfg(feature = "terminal")]
+    #[gpui::test]
+    fn agents_watched_project_shows_its_work(cx: &mut TestAppContext) {
+        use kyde_config::agents::HandoverKind;
+        use kyde_git::github::{PrActivity, PullRequest};
+        let (handle, dir) = boot(cx);
+        let pr = |number: u64, mine, asked| PrActivity {
+            pr: PullRequest {
+                number,
+                title: format!("t{number}"),
+                url: String::new(),
+                author: "a".into(),
+                head: format!("h{number}"),
+                draft: false,
+            },
+            mine,
+            asked,
+            head_oid: "o".into(),
+            unresolved: 0,
+            feedback_at: String::new(),
+        };
+        handle
+            .update(cx, |k, _w, cx| {
+                k.agents.cfg.setup_done = true;
+                k.agents.cfg.spaces = vec![kyde_config::agents::Space {
+                    path: dir.clone(),
+                    watch_prs: true,
+                    ..Default::default()
+                }];
+                k.switch_mode(Mode::Agents, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        handle
+            .update(cx, |k, _w, cx| {
+                k.agents.git_spaces.insert(dir.clone());
+                assert_eq!(k.agents_watch_status(&dir).0, "Not checked yet");
+                // A read lands: the review asked of you is handed over by itself, and kept.
+                k.agents
+                    .pr_read
+                    .insert(dir.clone(), (std::time::Instant::now(), None));
+                k.agents_set_pr_activity(
+                    dir.clone(),
+                    vec![pr(1, true, false), pr(2, false, true)],
+                    cx,
+                );
+                assert_eq!(
+                    k.agents_watch_status(&dir),
+                    (
+                        "Checked GitHub just now — 1 of yours open, 1 with your review asked for"
+                            .to_string(),
+                        false
+                    )
+                );
+                let h = &k.agents.cfg.handovers;
+                assert_eq!(
+                    (h.len(), h[0].number, h[0].what),
+                    (1, 2, HandoverKind::Review)
+                );
+                k.agents_bulk_open(cx);
+            })
+            .unwrap();
+        let mut vcx = gpui::VisualTestContext::from_window(handle.into(), cx);
+        vcx.run_until_parked();
+        assert!(
+            vcx.debug_bounds("watch-status").is_some(),
+            "the project says how it stands"
+        );
+        assert!(
+            vcx.debug_bounds("watch-handover").is_some(),
+            "and lists what it handed over"
+        );
+        // A read that fails says so, instead of nothing.
+        handle
+            .update(&mut vcx, |k, _w, _cx| {
+                let why = Some("no git remotes found".to_string());
+                k.agents
+                    .pr_read
+                    .insert(dir.clone(), (std::time::Instant::now(), why));
+                assert_eq!(
+                    k.agents_watch_status(&dir),
+                    (
+                        "Couldn't check GitHub just now: no git remotes found".to_string(),
+                        true
+                    )
+                );
             })
             .unwrap();
     }

@@ -241,6 +241,75 @@ pub struct AgentsCfg {
     /// line in a resolved comment ([`FIXES`]); anything bigger stays in its review.
     #[serde(default)]
     pub review_fixes: bool,
+    /// What watching handed to agents by itself, oldest first — the newest
+    /// [`HANDOVERS_KEPT`] of each project ([`Self::note_handover`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub handovers: Vec<Handover>,
+}
+
+/// How many of a project's [`AgentsCfg::handovers`] are kept.
+pub const HANDOVERS_KEPT: usize = 10;
+
+/// One pull request watching handed to an agent by itself.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Debug, Default)]
+pub struct Handover {
+    /// Its project.
+    pub space: PathBuf,
+    /// The pull request's number.
+    pub number: u64,
+    /// Its title then.
+    #[serde(default)]
+    pub title: String,
+    /// Its branch — how its worktree is found again.
+    #[serde(default)]
+    pub branch: String,
+    /// What the agent was handed.
+    pub what: HandoverKind,
+    /// When (Unix seconds).
+    pub at: i64,
+}
+
+/// What a [`Handover`] gave its agent.
+#[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Debug, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum HandoverKind {
+    /// A first review.
+    #[default]
+    Review,
+    /// A review again, of new commits.
+    Rereview,
+    /// This many unresolved review threads on your own.
+    Comments(usize),
+}
+
+impl AgentsCfg {
+    /// Note handover `h`, keeping only the newest [`HANDOVERS_KEPT`] of its project.
+    ///
+    /// ```
+    /// use kyde_config::agents::{AgentsCfg, Handover, HANDOVERS_KEPT};
+    /// let mut c = AgentsCfg::default();
+    /// for at in 0..20 {
+    ///     c.note_handover(Handover { space: "/a".into(), at, ..Handover::default() });
+    /// }
+    /// c.note_handover(Handover { space: "/b".into(), ..Handover::default() });
+    /// assert_eq!(c.handovers.len(), HANDOVERS_KEPT + 1);
+    /// assert_eq!(c.handovers[0].at, 20 - HANDOVERS_KEPT as i64);
+    /// ```
+    pub fn note_handover(&mut self, h: Handover) {
+        let space = h.space.clone();
+        self.handovers.push(h);
+        let mut over = self
+            .handovers
+            .iter()
+            .filter(|x| x.space == space)
+            .count()
+            .saturating_sub(HANDOVERS_KEPT);
+        self.handovers.retain(|x| {
+            let drop = over > 0 && x.space == space;
+            over -= usize::from(drop);
+            !drop
+        });
+    }
 }
 
 /// Who asked you, outside GitHub, to review a pull request.
@@ -474,6 +543,7 @@ impl Default for AgentsCfg {
             pr_follow: true,
             asked: std::collections::BTreeMap::new(),
             review_fixes: false,
+            handovers: Vec::new(),
         }
     }
 }
