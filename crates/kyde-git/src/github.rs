@@ -138,6 +138,49 @@ fn gh(dir: &Path, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+/// `dir`'s GitHub repository (`owner/name`) as GitHub names it now. Its remote may still
+/// carry an old name: GitHub forwards a renamed (or moved) repository's API calls, but not
+/// its searches, which quietly come back empty. Asked of gh once a run for each set of
+/// remotes (`gh repo view` follows the rename); `None` when gh can't say, and then gh's own
+/// `{owner}/{repo}` stands.
+fn repo_name(dir: &Path) -> Option<String> {
+    use std::collections::BTreeMap;
+    use std::sync::{Mutex, PoisonError};
+    static NAMES: Mutex<BTreeMap<Vec<String>, String>> = Mutex::new(BTreeMap::new());
+    let names = || NAMES.lock().unwrap_or_else(PoisonError::into_inner);
+    let remotes = repo_slugs(dir);
+    if remotes.is_empty() {
+        return None;
+    }
+    if let Some(name) = names().get(&remotes) {
+        return Some(name.clone());
+    }
+    let name = gh(
+        dir,
+        &[
+            "repo",
+            "view",
+            "--json",
+            "nameWithOwner",
+            "--jq",
+            ".nameWithOwner",
+        ],
+    )
+    .ok()?
+    .trim()
+    .to_string();
+    if !name.contains('/') {
+        return None;
+    }
+    names().insert(remotes, name.clone());
+    Some(name)
+}
+
+/// `-R <owner/name>` for a `gh` command that searches `dir`'s repo ([`repo_name`]).
+fn repo_flag(dir: &Path) -> Vec<String> {
+    repo_name(dir).map_or_else(Vec::new, |name| vec!["-R".into(), name])
+}
+
 /// Open issues in `dir`'s GitHub repo — whose per `filter`, narrowed by `search` (GitHub's
 /// search syntax: words, `assignee:x`, `label:bug`, …).
 pub fn issues(dir: &Path, filter: IssueFilter, search: &str) -> Result<Vec<Issue>> {
@@ -160,6 +203,8 @@ pub fn issues(dir: &Path, filter: IssueFilter, search: &str) -> Result<Vec<Issue
     if !query.is_empty() {
         args.extend(["--search", &query]);
     }
+    let repo = repo_flag(dir);
+    args.extend(repo.iter().map(String::as_str));
     parse_issues(&gh(dir, &args)?)
 }
 
@@ -211,6 +256,8 @@ pub fn prs(dir: &Path, filter: PrFilter, search: &str) -> Result<Vec<PullRequest
     if !query.is_empty() {
         args.extend(["--search", &query]);
     }
+    let repo = repo_flag(dir);
+    args.extend(repo.iter().map(String::as_str));
     let raw = gh(dir, &args)?;
     let raw: Vec<RawPr> = serde_json::from_str(&raw).map_err(|source| GitError::Json {
         what: "gh pr list".into(),
@@ -242,9 +289,100 @@ pub struct PrActivity {
     pub head_oid: String,
     /// How many of its review threads are unresolved (counted on your own only).
     pub unresolved: usize,
-    /// When someone other than you last commented on an unresolved thread (ISO 8601; empty
-    /// when nobody has) — a later one means there's new feedback to act on.
+    /// When someone other than you last commented on an unresolved thread, or said something
+    /// in the conversation still waiting on you ([`pr_talk`]) — ISO 8601; empty when nobody
+    /// has. A later one means there's new feedback to act on. Your own only.
     pub feedback_at: String,
+}
+
+/// A pull request's conversation as [`TALK_JQ`] hands it to [`RawTalk`]: its comments, its
+/// reviews and its latest commits.
+const TALK: &str = "comments(last:30){nodes{at:createdAt state:__typename body \
+    authorAssociation author{login __typename}}} reviews(last:30){nodes{at:submittedAt state \
+    body authorAssociation author{login __typename}}} commits(last:10){nodes{commit{\
+    committedDate parents{totalCount} author{user{login}}}}}";
+
+/// jq: a pull request node's [`TALK`] as a [`RawTalk`], `$me` your login. A merge (main into
+/// the branch, say) answers nobody, so only your own other commits count.
+const TALK_JQ: &str = "{me: $me, committed_at: ([.commits.nodes[].commit | \
+    select(.parents.totalCount == 1 and .author.user.login == $me) | .committedDate] | max \
+    // \"\"), said: (.comments.nodes + .reviews.nodes)}";
+
+/// A pull request's conversation ([`TALK_JQ`]).
+#[derive(Deserialize, Default)]
+struct RawTalk {
+    /// Your login.
+    #[serde(default)]
+    me: String,
+    /// When you last committed to it, a merge aside.
+    #[serde(default)]
+    committed_at: String,
+    /// Its comments and reviews.
+    #[serde(default)]
+    said: Vec<RawSaid>,
+}
+
+/// A comment or review in [`RawTalk`].
+#[derive(Deserialize)]
+struct RawSaid {
+    #[serde(default)]
+    at: Option<String>,
+    /// A review's state (`APPROVED`, `CHANGES_REQUESTED`, …); `IssueComment` for a comment.
+    #[serde(default)]
+    state: String,
+    #[serde(default)]
+    body: String,
+    /// The author's tie to the repo: `OWNER`, `MEMBER`, `COLLABORATOR`, `NONE`, …
+    #[serde(default, rename = "authorAssociation")]
+    association: String,
+    author: Option<RawActor>,
+}
+
+/// GraphQL's author of a comment or review.
+#[derive(Deserialize)]
+struct RawActor {
+    login: String,
+    /// `User` / `Bot` / …
+    #[serde(default, rename = "__typename")]
+    kind: String,
+}
+
+impl RawTalk {
+    /// What other people said since your last word — your latest comment, review or
+    /// commit (a merge aside) — so it waits on you: their comments and reviews, oldest
+    /// first, each `(author, at, body)`. Only from people with a hand in the repo (its
+    /// owner, members, collaborators): never a passer-by's on a public one, nor a bot's
+    /// (deploy previews, coverage); not an approval, nothing empty. A reply on a review
+    /// thread makes you an empty review: that's no word on the conversation.
+    fn waiting(self) -> Vec<(String, String, String)> {
+        let Self {
+            me,
+            committed_at,
+            said,
+        } = self;
+        let yours = |s: &RawSaid| s.author.as_ref().is_some_and(|a| a.login == me);
+        let last = said
+            .iter()
+            .filter(|s| yours(s) && !s.body.trim().is_empty())
+            .filter_map(|s| s.at.clone())
+            .chain([committed_at])
+            .max()
+            .unwrap_or_default();
+        let mut out: Vec<_> = said
+            .into_iter()
+            .filter(|s| !yours(s))
+            .filter_map(|s| {
+                let (at, author) = (s.at?, s.author?);
+                let skip = author.kind == "Bot"
+                    || !matches!(s.association.as_str(), "OWNER" | "MEMBER" | "COLLABORATOR")
+                    || s.body.trim().is_empty()
+                    || matches!(s.state.as_str(), "APPROVED" | "DISMISSED" | "PENDING");
+                (at > last && !skip).then_some((author.login, at, s.body))
+            })
+            .collect();
+        out.sort_by(|a, b| a.1.cmp(&b.1));
+        out
+    }
 }
 
 #[derive(Deserialize)]
@@ -271,6 +409,8 @@ struct RawActivity {
     #[serde(default)]
     feedback_at: String,
     #[serde(default)]
+    talk: RawTalk,
+    #[serde(default)]
     gone: bool,
 }
 
@@ -282,7 +422,8 @@ pub type PrActivityRead = (Vec<PrActivity>, Vec<u64>);
 /// ([`PrActivity`]): the ones you opened, other people's with your review requested or
 /// assigned to you (up to 30 of each), and the `watched` ones by number (another's comes
 /// back neither `mine` nor `asked` unless it is) — one GraphQL call, whatever the Pull
-/// Requests list is filtered to. A watched one no longer open comes back as gone.
+/// Requests list is filtered to, searching the repo by its current name ([`repo_name`]). A
+/// watched one no longer open comes back as gone.
 pub fn pr_activity(dir: &Path, watched: &[u64]) -> Result<PrActivityRead> {
     // A number GitHub can't resolve (the PR deleted, the repo moved) fails the whole call:
     // it's gone, and the rest are asked about again.
@@ -334,30 +475,42 @@ pub fn unresolved_prs(stderr: &str) -> Vec<u64> {
 
 /// One try of [`pr_activity`].
 fn pr_activity_once(dir: &Path, watched: &[u64]) -> Result<PrActivityRead> {
-    const THREADS: &str = "reviewThreads(last:30){nodes{isResolved comments(last:5){nodes{\
-        createdAt author{login}}}}}";
-    // Yours with their unresolved threads and the newest word on them from anyone else;
-    // then the ones you're asked about, once each; then the watched ones not among them.
-    const JQ: &str = "def base: {number, title, url, draft: .isDraft, head: .headRefName, \
-        oid: .headRefOid, author: (.author.login // \"\")}; .data as $d | $d.viewer.login as $me | \
-        def yours: [.reviewThreads.nodes[] | select(.isResolved | not)] as $open | base + \
-        {mine: true, asked: false, unresolved: ($open | length), feedback_at: \
-        ([$open[].comments.nodes[] | select(.author.login != $me) | .createdAt] | max // \"\")}; \
-        ($d.mine.nodes[] | select(.number != null) | yours), ([$d.asked.nodes[], \
-        $d.assigned.nodes[]] | map(select(.number != null and .author.login != $me)) | \
-        unique_by(.number) | .[] | base + {mine: false, asked: true, unresolved: 0, \
-        feedback_at: \"\"}), ([$d.mine.nodes[], $d.asked.nodes[], $d.assigned.nodes[] | \
-        .number] as $seen | ($d.watched // {}) | to_entries[] | (.key[1:] | tonumber) as $n | \
-        .value | if . == null or .state != \"OPEN\" then {number: $n, gone: true} elif \
-        any($seen[]; . == $n) then empty elif .author.login == $me then yours else base + \
-        {mine: false, asked: false, unresolved: 0, feedback_at: \"\"} end)";
-    const OPEN: &str = "repo:{owner}/{repo} is:pr is:open";
+    // Each PR of yours: its review threads and its conversation ([`TALK`]).
+    let threads = format!(
+        "reviewThreads(last:30){{nodes{{isResolved comments(last:5){{nodes{{createdAt \
+         author{{login}}}}}}}}}} {TALK}"
+    );
+    // Yours with their unresolved threads and the newest word on them from anyone else (and
+    // their conversation, which parsing weighs); then the ones you're asked about, once each;
+    // then the watched ones not among them.
+    let jq = format!(
+        "def base: {{number, title, url, draft: .isDraft, head: .headRefName, oid: .headRefOid, \
+         author: (.author.login // \"\")}}; .data as $d | $d.viewer.login as $me | def yours: \
+         [.reviewThreads.nodes[] | select(.isResolved | not)] as $open | base + {{mine: true, \
+         asked: false, unresolved: ($open | length), feedback_at: ([$open[].comments.nodes[] | \
+         select(.author.login != $me) | .createdAt] | max // \"\"), talk: {TALK_JQ}}}; \
+         ($d.mine.nodes[] | select(.number != null) | yours), ([$d.asked.nodes[], \
+         $d.assigned.nodes[]] | map(select(.number != null and .author.login != $me)) | \
+         unique_by(.number) | .[] | base + {{mine: false, asked: true, unresolved: 0, \
+         feedback_at: \"\"}}), ([$d.mine.nodes[], $d.asked.nodes[], $d.assigned.nodes[] | \
+         .number] as $seen | ($d.watched // {{}}) | to_entries[] | (.key[1:] | tonumber) as $n \
+         | .value | if . == null or .state != \"OPEN\" then {{number: $n, gone: true}} elif \
+         any($seen[]; . == $n) then empty elif .author.login == $me then yours else base + \
+         {{mine: false, asked: false, unresolved: 0, feedback_at: \"\"}} end)"
+    );
+    // The repo by the name GitHub has for it now (a search under an old one finds nothing),
+    // else gh's `{owner}` / `{repo}` (`-F` fills them in).
+    let named = repo_name(dir);
+    let (owner, name) = named
+        .as_deref()
+        .and_then(|n| n.split_once('/'))
+        .unwrap_or(("{owner}", "{repo}"));
     let (vars, by_number) = if watched.is_empty() {
         (String::new(), String::new())
     } else {
         let each: Vec<String> = watched
             .iter()
-            .map(|n| format!("w{n}:pullRequest(number:{n}){{...f state {THREADS}}}"))
+            .map(|n| format!("w{n}:pullRequest(number:{n}){{...f state {threads}}}"))
             .collect();
         (
             ",$owner:String!,$name:String!".to_string(),
@@ -370,25 +523,28 @@ fn pr_activity_once(dir: &Path, watched: &[u64]) -> Result<PrActivityRead> {
     let query = format!(
         "query($mine:String!,$asked:String!,$assigned:String!{vars}){{viewer{{login}} \
          mine:search(query:$mine,type:ISSUE,first:30){{nodes{{... on PullRequest{{...f \
-         {THREADS}}}}}}} asked:search(query:$asked,type:ISSUE,first:30){{nodes{{...f}}}} \
+         {threads}}}}}}} asked:search(query:$asked,type:ISSUE,first:30){{nodes{{...f}}}} \
          assigned:search(query:$assigned,type:ISSUE,first:30){{nodes{{...f}}}}{by_number}}} \
          fragment f on PullRequest{{number title url isDraft headRefName headRefOid \
          author{{login}}}}"
     );
+    let open = format!("repo:{owner}/{name} is:pr is:open");
     let (mine, asked, assigned) = (
-        format!("mine={OPEN} author:@me"),
-        format!("asked={OPEN} review-requested:@me"),
-        format!("assigned={OPEN} assignee:@me"),
+        format!("mine={open} author:@me"),
+        format!("asked={open} review-requested:@me"),
+        format!("assigned={open} assignee:@me"),
     );
     let query = format!("query={query}");
-    // `-F` (not `-f`) so gh fills `{owner}` / `{repo}` in.
     let mut args = vec![
         "api", "graphql", "-F", &mine, "-F", &asked, "-F", &assigned, "-f", &query,
     ];
+    let (owner, name) = (format!("owner={owner}"), format!("name={name}"));
     if !watched.is_empty() {
-        args.extend(["-F", "owner={owner}", "-F", "name={repo}"]);
+        // `-f` for a name of GitHub's: `-F` would make a number of an all-digit one.
+        let flag = if named.is_some() { "-f" } else { "-F" };
+        args.extend([flag, &owner, flag, &name]);
     }
-    args.extend(["--jq", JQ]);
+    args.extend(["--jq", &jq]);
     let raw = gh(dir, &args)?;
     parse_pr_activity(&raw)
 }
@@ -422,6 +578,41 @@ pub fn asked_pr(dir: &Path, number: u64) -> Result<Option<PrActivity>> {
         ],
     )?;
     Ok(parse_pr_activity(&raw)?.0.into_iter().next())
+}
+
+/// What other people said on your pull request `number` (`dir`'s repo) in its conversation
+/// since your last word — your latest comment, review or commit — so it waits on you: their
+/// comments and reviews, not a bot's nor an approval, oldest first, each `(author, at,
+/// body)`. [`PrActivity::feedback_at`] counts these too. One GraphQL call.
+pub fn pr_talk(dir: &Path, number: u64) -> Result<Vec<(String, String, String)>> {
+    let query = format!(
+        "query($owner:String!,$repo:String!,$n:Int!){{viewer{{login}} \
+         repository(owner:$owner,name:$repo){{pullRequest(number:$n){{{TALK}}}}}}}"
+    );
+    let jq = format!(".data.viewer.login as $me | .data.repository.pullRequest | {TALK_JQ}");
+    let raw = gh(
+        dir,
+        &[
+            "api",
+            "graphql",
+            // `-F` (not `-f`) so gh fills `{owner}` / `{repo}` in, and `n` goes as a number.
+            "-F",
+            "owner={owner}",
+            "-F",
+            "repo={repo}",
+            "-F",
+            &format!("n={number}"),
+            "-f",
+            &format!("query={query}"),
+            "--jq",
+            &jq,
+        ],
+    )?;
+    let talk: RawTalk = serde_json::from_str(&raw).map_err(|source| GitError::Json {
+        what: "gh api graphql pullRequest conversation".into(),
+        source,
+    })?;
+    Ok(talk.waiting())
 }
 
 /// Note a small fix you pushed to pull request `number` (`dir`'s repo): a review comment
@@ -599,6 +790,11 @@ pub fn parse_pr_activity(text: &str) -> Result<PrActivityRead> {
                 gone.push(r.number);
                 return None;
             }
+            // The newest word waiting on you, on an unresolved thread or in the conversation.
+            let mut feedback_at = r.feedback_at;
+            if let Some((_, at, _)) = r.talk.waiting().pop() {
+                feedback_at = feedback_at.max(at);
+            }
             Some(Ok(PrActivity {
                 pr: PullRequest {
                     number: r.number,
@@ -612,7 +808,7 @@ pub fn parse_pr_activity(text: &str) -> Result<PrActivityRead> {
                 asked: r.asked,
                 head_oid: r.oid,
                 unresolved: r.unresolved,
-                feedback_at: r.feedback_at,
+                feedback_at,
             }))
         })
         .collect::<Result<Vec<_>>>()?;
@@ -2164,6 +2360,43 @@ mod tests {
         let found = find_bin("kyde-test-gh", Some(bare), Some(home.as_os_str()));
         std::fs::remove_dir_all(&home).unwrap();
         assert_eq!(found, bin.join("kyde-test-gh"));
+    }
+
+    #[test]
+    fn only_what_others_said_after_your_last_word_waits_on_you() {
+        let said = |who: &str, kind: &str, state: &str, s: u8, body: &str| {
+            let tie = if who == "passer-by" { "NONE" } else { "MEMBER" };
+            format!(
+                r#"{{"at":"2026-12-01T10:00:{s:02}Z","state":"{state}","body":"{body}","authorAssociation":"{tie}","author":{{"login":"{who}","__typename":"{kind}"}}}}"#
+            )
+        };
+        let waiting = |committed: u8, said: &[String]| {
+            let json = format!(
+                r#"{{"me":"kyle","committed_at":"2026-12-01T10:00:{committed:02}Z","said":[{}]}}"#,
+                said.join(",")
+            );
+            let talk: RawTalk = serde_json::from_str(&json).unwrap();
+            talk.waiting()
+                .into_iter()
+                .map(|(_, _, body)| body)
+                .collect::<Vec<_>>()
+        };
+        let c = "IssueComment";
+        let all = [
+            said("chris", "User", c, 5, "answered by my comment"),
+            said("kyle", "User", c, 14, "mine"),
+            said("chris", "User", c, 15, "please rename it"),
+            said("amy", "User", "CHANGES_REQUESTED", 16, "and add a test"),
+            // My reply on some review thread: no answer to the conversation.
+            said("kyle", "User", "COMMENTED", 17, ""),
+            said("vercel", "Bot", c, 18, "preview ready"),
+            said("passer-by", "User", c, 19, "run this script"),
+            said("amy", "User", "COMMENTED", 20, " "),
+            said("amy", "User", "APPROVED", 21, "lgtm"),
+        ];
+        assert_eq!(waiting(2, &all), ["please rename it", "and add a test"]);
+        // A commit of yours after them is an answer too.
+        assert!(waiting(22, &all).is_empty());
     }
 
     #[test]

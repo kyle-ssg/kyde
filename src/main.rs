@@ -1504,6 +1504,11 @@ struct AgentsView {
     /// Its unresolved review threads, ready to hand to an agent (Action comments).
     #[cfg_attr(not(feature = "terminal"), allow(dead_code))]
     gh_unresolved: Vec<agents::Feedback>,
+    /// On your own PR, what was said to you in its conversation since your last word
+    /// (`pr_talk`), which Action comments hands over with the threads; `None` until read
+    /// (or when it couldn't be).
+    #[cfg_attr(not(feature = "terminal"), allow(dead_code))]
+    gh_talk: Option<Vec<(String, String, String)>>,
     /// Review feedback queued per PR worktree until its agent can take it.
     #[cfg(feature = "terminal")]
     feedback: std::collections::HashMap<PathBuf, PrFeedback>,
@@ -2186,6 +2191,7 @@ impl AgentsView {
             gh_pr_tab: PrTab::Conversation,
             gh_cards: Vec::new(),
             gh_unresolved: Vec::new(),
+            gh_talk: None,
             #[cfg(feature = "terminal")]
             feedback: std::collections::HashMap::new(),
             gh_comment: cx.new(|cx| {
@@ -8974,7 +8980,8 @@ mod gpui_smoke_tests {
 
     /// Watching: what's new on a PR handed over from the window with "keep watching" ticked
     /// (while it still is), or on any PR of a watched project, is followed up by itself — new
-    /// commits on another's, new comments on yours — and never waits in the bulk window. A
+    /// commits on another's, new comments on yours (in a thread, or in its conversation since
+    /// your last word) — and never waits in the bulk window. A
     /// watched PR stays followed off the list (your review no longer asked for) until it's
     /// merged or closed, which takes its record, watch and all, with it.
     #[cfg(feature = "terminal")]
@@ -9026,6 +9033,9 @@ mod gpui_smoke_tests {
                         pr(3, true, "o3", 1, day2),
                         // Watched, but nothing new.
                         pr(4, false, "o4", 0, ""),
+                        // Yours, no threads, but someone said something to you since your
+                        // last word: not watched.
+                        pr(5, true, "o5", 0, day2),
                     ],
                 );
                 assert!(k.agents.cfg.pr_follow, "on unless you turn it off");
@@ -9034,7 +9044,7 @@ mod gpui_smoke_tests {
                 let b = k.agents_bulk_targets();
                 assert_eq!(
                     (numbers(&b.review), numbers(&b.comments)),
-                    (vec![2], vec![])
+                    (vec![2], vec![5])
                 );
                 // Watching off: they all wait in the window.
                 k.agents.cfg.pr_follow = false;
@@ -9043,14 +9053,14 @@ mod gpui_smoke_tests {
                 let b = k.agents_bulk_targets();
                 assert_eq!(
                     (numbers(&b.review), numbers(&b.comments)),
-                    (vec![1, 2], vec![3])
+                    (vec![1, 2], vec![3, 5])
                 );
                 // The whole project watched: all of it is picked up, none of it waits.
                 k.agents.cfg.spaces[0].watch_prs = true;
                 let (review, comments) = k.agents_follow_up_targets(&dir);
                 assert_eq!(
                     (numbers(&review), numbers(&comments)),
-                    (vec![1, 2], vec![3])
+                    (vec![1, 2], vec![3, 5])
                 );
                 assert_eq!(k.agents_bulk_count(), 0);
                 k.agents.cfg.spaces[0].watch_prs = false;
