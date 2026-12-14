@@ -4329,13 +4329,45 @@ impl Kyde {
         Some((space, pr))
     }
 
-    /// Action comments: hand every unresolved review thread to the PR's agent.
+    /// Action comments: hand every unresolved review thread to the PR's agent, and on your
+    /// own what was said to you in its conversation since the last hand-off — all that
+    /// marking it actioned covers.
     fn agents_action_unresolved(&mut self, cx: &mut Context<Self>) {
-        let items = self.agents.gh_unresolved.clone();
         if let Some((space, pr)) = self.agents_selected_pr() {
-            self.agents_mark_acted(&space, pr.number, true, cx);
+            let since = self.agents_comments_since(&space, pr.number);
+            let talk = self.agents.gh_talk.clone();
+            let mut items = self.agents.gh_unresolved.clone();
+            items.extend(talk_feedback(talk.clone().unwrap_or_default(), &since));
+            // Marked actioned only once all that covers has gone: with the conversation
+            // unread, the bulk button and watching still offer what's in it.
+            if talk.is_some() {
+                self.agents_mark_acted(&space, pr.number, true, cx);
+            }
             self.agents_action_feedback(space, pr, items, true, cx);
         }
+    }
+
+    /// How many comments in the selected PR `n`'s conversation (of `space`) Action comments
+    /// would hand over: what was said to you since the last hand-off.
+    fn agents_talk_new(&self, space: &Path, n: u64) -> usize {
+        let since = self.agents_comments_since(space, n);
+        self.agents
+            .gh_talk
+            .iter()
+            .flatten()
+            .filter(|(_, at, _)| *at > since)
+            .count()
+    }
+
+    /// When the comments on PR `n` of `space` were last handed over ("": never) — what's
+    /// new in its conversation was said after it.
+    fn agents_comments_since(&self, space: &Path, n: u64) -> String {
+        self.agents
+            .cfg
+            .pr_acted
+            .get(&kyde_config::agents::pr_key(space, n))
+            .map(|p| p.comments_at.clone())
+            .unwrap_or_default()
     }
 
     /// Action comment: hand the comment at `at` to the PR's agent.
@@ -5178,20 +5210,15 @@ impl Kyde {
         for (space, a) in prs {
             let (pr, stamp) = (a.pr, a.feedback_at);
             // What was said before the last hand-off went over with it.
-            let since = self
-                .agents
-                .cfg
-                .pr_acted
-                .get(&kyde_config::agents::pr_key(&space, pr.number))
-                .map(|p| p.comments_at.clone())
-                .unwrap_or_default();
+            let since = self.agents_comments_since(&space, pr.number);
             cx.spawn(async move |this, cx| {
                 let (dir, n) = (space.clone(), pr.number);
                 let r = cx
                     .background_executor()
                     .spawn(async move {
+                        // The conversation failing to read doesn't hold the threads back.
                         let (_, threads) = kyde_git::github::reviews(&dir, n)?;
-                        Ok::<_, kyde_git::GitError>((threads, kyde_git::github::pr_talk(&dir, n)?))
+                        Ok::<_, kyde_git::GitError>((threads, kyde_git::github::pr_talk(&dir, n)))
                     })
                     .await;
                 this.update(cx, |this, cx| match r {
@@ -5200,7 +5227,22 @@ impl Kyde {
                         // meanwhile still counts as new.
                         this.agents_note_acted(&space, n, true, stamp, cx);
                         let mut items = unresolved_feedback(&threads);
-                        items.extend(talk_feedback(talk, &since));
+                        match talk {
+                            Ok(talk) => items.extend(talk_feedback(talk, &since)),
+                            Err(e) => {
+                                // Its comments didn't go: still new, to be offered again.
+                                let key = kyde_config::agents::pr_key(&space, n);
+                                if let Some(acted) = this.agents.cfg.pr_acted.get_mut(&key) {
+                                    acted.comments_at = since;
+                                    this.agents_save(cx);
+                                }
+                                this.agents.note = Some(format!(
+                                    "Couldn't read #{n}'s conversation: {}",
+                                    crate::agents::git_reason(&e.to_string())
+                                ));
+                                cx.notify();
+                            }
+                        }
                         this.agents_action_feedback(space, pr, items, false, cx);
                     }
                     Err(e) => {
@@ -8401,6 +8443,7 @@ impl Kyde {
         self.agents.gh_detail = None;
         self.agents.gh_cards.clear();
         self.agents.gh_unresolved.clear();
+        self.agents.gh_talk = None;
         self.agents.gh_diff = None;
         self.agents.gh_reply_to = None;
         self.agents.merge_armed = false;
@@ -8408,9 +8451,18 @@ impl Kyde {
             self.agents_fetch_pr_diff(space.clone(), n, cx);
         }
         let need_merge = tab == SideTab::Prs && !self.agents.gh_merge.contains_key(&space);
+        // Your own PR's conversation, for Action comments (agents only).
+        let talk = cfg!(feature = "terminal")
+            && tab == SideTab::Prs
+            && self
+                .agents
+                .pr_activity
+                .get(&space)
+                .and_then(|l| l.iter().find(|a| a.pr.number == n))
+                .is_some_and(|a| a.mine);
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let (r, merge) = cx
+            let (r, merge, talk) = cx
                 .background_executor()
                 .spawn(async move {
                     use kyde_git::github as gh;
@@ -8421,7 +8473,13 @@ impl Kyde {
                     } else {
                         gh::issue_detail(&space, n).map(|d| (d, Default::default()))
                     };
-                    (r, merge)
+                    // Not your own: nothing of its conversation to hand over.
+                    let talk = if talk {
+                        gh::pr_talk(&space, n).ok()
+                    } else {
+                        Some(Vec::new())
+                    };
+                    (r, merge, talk)
                 })
                 .await;
             this.update(cx, |this, cx| {
@@ -8432,6 +8490,7 @@ impl Kyde {
                 if this.agents.gh_selected.as_ref() != Some(&key) {
                     return;
                 }
+                this.agents.gh_talk = talk;
                 match r {
                     Ok((d, (reviews, threads))) => {
                         // The lists are open-only: one that merged / closed since it was
@@ -8792,25 +8851,34 @@ impl Kyde {
                     .into_any_element()
                 })
         };
-        // Every unresolved review thread, to the agent in the PR's worktree.
+        // Every unresolved review thread (and on your own, what was said to you since), to
+        // the agent in the PR's worktree.
         #[cfg(feature = "terminal")]
-        let action_all = (is_pr
-            && d.state.eq_ignore_ascii_case("open")
-            && !self.agents.gh_unresolved.is_empty())
-        .then(|| {
-            let count = self.agents.gh_unresolved.len();
-            btn_primary("agents-gh-action-all", "Action comments")
-                .tooltip(ui::tip(format!(
-                    "Hand the {count} unresolved review thread{} to an agent in this PR's \
-                     worktree",
-                    if count == 1 { "" } else { "s" }
-                )))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _e, _w, cx| this.agents_action_unresolved(cx)),
-                )
-                .into_any_element()
-        });
+        let (threads, said) = (
+            self.agents.gh_unresolved.len(),
+            self.agents_talk_new(&space, n),
+        );
+        #[cfg(feature = "terminal")]
+        let action_all = (is_pr && d.state.eq_ignore_ascii_case("open") && threads + said > 0)
+            .then(|| {
+                let plural = |count: usize| if count == 1 { "" } else { "s" };
+                let on_threads = format!("{threads} unresolved review thread{}", plural(threads));
+                let in_talk = format!("{said} new comment{} in its conversation", plural(said));
+                let what = match (threads, said) {
+                    (_, 0) => on_threads,
+                    (0, _) => in_talk,
+                    _ => format!("{on_threads} and {in_talk}"),
+                };
+                btn_primary("agents-gh-action-all", "Action comments")
+                    .tooltip(ui::tip(format!(
+                        "Hand the {what} to an agent in this PR's worktree"
+                    )))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _e, _w, cx| this.agents_action_unresolved(cx)),
+                    )
+                    .into_any_element()
+            });
         #[cfg(not(feature = "terminal"))]
         let action_all: Option<gpui::AnyElement> = None;
         let url = d.url.clone();

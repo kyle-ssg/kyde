@@ -296,14 +296,17 @@ pub struct PrActivity {
 }
 
 /// A pull request's conversation as [`TALK_JQ`] hands it to [`RawTalk`]: its comments, its
-/// reviews and its head commit.
+/// reviews and its latest commits.
 const TALK: &str = "comments(last:30){nodes{at:createdAt state:__typename body \
-    author{login __typename}}} reviews(last:30){nodes{at:submittedAt state body \
-    author{login __typename}}} commits(last:1){nodes{commit{committedDate}}}";
+    authorAssociation author{login __typename}}} reviews(last:30){nodes{at:submittedAt state \
+    body authorAssociation author{login __typename}}} commits(last:10){nodes{commit{\
+    committedDate parents{totalCount} author{user{login}}}}}";
 
-/// jq: a pull request node's [`TALK`] as a [`RawTalk`], `$me` your login.
-const TALK_JQ: &str = "{me: $me, head_at: (.commits.nodes[0].commit.committedDate // \"\"), \
-    said: (.comments.nodes + .reviews.nodes)}";
+/// jq: a pull request node's [`TALK`] as a [`RawTalk`], `$me` your login. A merge (main into
+/// the branch, say) answers nobody, so only your own other commits count.
+const TALK_JQ: &str = "{me: $me, committed_at: ([.commits.nodes[].commit | \
+    select(.parents.totalCount == 1 and .author.user.login == $me) | .committedDate] | max \
+    // \"\"), said: (.comments.nodes + .reviews.nodes)}";
 
 /// A pull request's conversation ([`TALK_JQ`]).
 #[derive(Deserialize, Default)]
@@ -311,9 +314,9 @@ struct RawTalk {
     /// Your login.
     #[serde(default)]
     me: String,
-    /// When its head commit was made.
+    /// When you last committed to it, a merge aside.
     #[serde(default)]
-    head_at: String,
+    committed_at: String,
     /// Its comments and reviews.
     #[serde(default)]
     said: Vec<RawSaid>,
@@ -329,6 +332,9 @@ struct RawSaid {
     state: String,
     #[serde(default)]
     body: String,
+    /// The author's tie to the repo: `OWNER`, `MEMBER`, `COLLABORATOR`, `NONE`, …
+    #[serde(default, rename = "authorAssociation")]
+    association: String,
     author: Option<RawActor>,
 }
 
@@ -342,17 +348,24 @@ struct RawActor {
 }
 
 impl RawTalk {
-    /// What other people said since your last word — your latest comment, review or commit
-    /// — so it waits on you: their comments and reviews, oldest first, each `(author, at,
-    /// body)`. Not a bot's (deploy previews, coverage), not an approval, nothing empty.
+    /// What other people said since your last word — your latest comment, review or
+    /// commit (a merge aside) — so it waits on you: their comments and reviews, oldest
+    /// first, each `(author, at, body)`. Only from people with a hand in the repo (its
+    /// owner, members, collaborators): never a passer-by's on a public one, nor a bot's
+    /// (deploy previews, coverage); not an approval, nothing empty. A reply on a review
+    /// thread makes you an empty review: that's no word on the conversation.
     fn waiting(self) -> Vec<(String, String, String)> {
-        let Self { me, head_at, said } = self;
+        let Self {
+            me,
+            committed_at,
+            said,
+        } = self;
         let yours = |s: &RawSaid| s.author.as_ref().is_some_and(|a| a.login == me);
         let last = said
             .iter()
-            .filter(|s| yours(s))
+            .filter(|s| yours(s) && !s.body.trim().is_empty())
             .filter_map(|s| s.at.clone())
-            .chain([head_at])
+            .chain([committed_at])
             .max()
             .unwrap_or_default();
         let mut out: Vec<_> = said
@@ -361,6 +374,7 @@ impl RawTalk {
             .filter_map(|s| {
                 let (at, author) = (s.at?, s.author?);
                 let skip = author.kind == "Bot"
+                    || !matches!(s.association.as_str(), "OWNER" | "MEMBER" | "COLLABORATOR")
                     || s.body.trim().is_empty()
                     || matches!(s.state.as_str(), "APPROVED" | "DISMISSED" | "PENDING");
                 (at > last && !skip).then_some((author.login, at, s.body))
@@ -2351,13 +2365,14 @@ mod tests {
     #[test]
     fn only_what_others_said_after_your_last_word_waits_on_you() {
         let said = |who: &str, kind: &str, state: &str, s: u8, body: &str| {
+            let tie = if who == "passer-by" { "NONE" } else { "MEMBER" };
             format!(
-                r#"{{"at":"2026-12-01T10:00:{s:02}Z","state":"{state}","body":"{body}","author":{{"login":"{who}","__typename":"{kind}"}}}}"#
+                r#"{{"at":"2026-12-01T10:00:{s:02}Z","state":"{state}","body":"{body}","authorAssociation":"{tie}","author":{{"login":"{who}","__typename":"{kind}"}}}}"#
             )
         };
-        let waiting = |head: u8, said: &[String]| {
+        let waiting = |committed: u8, said: &[String]| {
             let json = format!(
-                r#"{{"me":"kyle","head_at":"2026-12-01T10:00:{head:02}Z","said":[{}]}}"#,
+                r#"{{"me":"kyle","committed_at":"2026-12-01T10:00:{committed:02}Z","said":[{}]}}"#,
                 said.join(",")
             );
             let talk: RawTalk = serde_json::from_str(&json).unwrap();
@@ -2372,13 +2387,16 @@ mod tests {
             said("kyle", "User", c, 14, "mine"),
             said("chris", "User", c, 15, "please rename it"),
             said("amy", "User", "CHANGES_REQUESTED", 16, "and add a test"),
-            said("vercel", "Bot", c, 17, "preview ready"),
-            said("amy", "User", "COMMENTED", 18, " "),
-            said("amy", "User", "APPROVED", 19, "lgtm"),
+            // My reply on some review thread: no answer to the conversation.
+            said("kyle", "User", "COMMENTED", 17, ""),
+            said("vercel", "Bot", c, 18, "preview ready"),
+            said("passer-by", "User", c, 19, "run this script"),
+            said("amy", "User", "COMMENTED", 20, " "),
+            said("amy", "User", "APPROVED", 21, "lgtm"),
         ];
         assert_eq!(waiting(2, &all), ["please rename it", "and add a test"]);
-        // A push after them is an answer too.
-        assert!(waiting(20, &all).is_empty());
+        // A commit of yours after them is an answer too.
+        assert!(waiting(22, &all).is_empty());
     }
 
     #[test]

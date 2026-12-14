@@ -1504,6 +1504,11 @@ struct AgentsView {
     /// Its unresolved review threads, ready to hand to an agent (Action comments).
     #[cfg_attr(not(feature = "terminal"), allow(dead_code))]
     gh_unresolved: Vec<agents::Feedback>,
+    /// On your own PR, what was said to you in its conversation since your last word
+    /// (`pr_talk`), which Action comments hands over with the threads; `None` until read
+    /// (or when it couldn't be).
+    #[cfg_attr(not(feature = "terminal"), allow(dead_code))]
+    gh_talk: Option<Vec<(String, String, String)>>,
     /// Review feedback queued per PR worktree until its agent can take it.
     #[cfg(feature = "terminal")]
     feedback: std::collections::HashMap<PathBuf, PrFeedback>,
@@ -2186,6 +2191,7 @@ impl AgentsView {
             gh_pr_tab: PrTab::Conversation,
             gh_cards: Vec::new(),
             gh_unresolved: Vec::new(),
+            gh_talk: None,
             #[cfg(feature = "terminal")]
             feedback: std::collections::HashMap::new(),
             gh_comment: cx.new(|cx| {
