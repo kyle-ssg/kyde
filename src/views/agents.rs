@@ -1053,6 +1053,10 @@ impl Kyde {
             k.strip_prefix(prefix)
                 .is_none_or(|n| n.parse::<u64>().is_err())
         });
+        self.agents
+            .cfg
+            .handovers
+            .retain(|h| h.space != removed.path);
         self.agents.pr_activity.remove(&removed.path);
         #[cfg(feature = "terminal")]
         for wt in std::iter::once(&removed.path).chain(&removed.worktrees) {
@@ -4740,6 +4744,44 @@ impl Kyde {
                 .iter()
                 .map(|(_, a)| format!("acting on new comments on #{}", a.pr.number)),
         );
+        // Kept, so the Something new screen shows what watching did.
+        let at = crate::agents::now_secs();
+        for (space, a, what) in review
+            .iter()
+            .map(|(s, a)| {
+                let again = matches!(self.agents_review_state(s, &a.pr), ReviewState::Done(_));
+                let what = if again {
+                    kyde_config::agents::HandoverKind::Rereview
+                } else {
+                    kyde_config::agents::HandoverKind::Review
+                };
+                (s, a, what)
+            })
+            .chain(comments.iter().map(|(s, a)| {
+                (
+                    s,
+                    a,
+                    kyde_config::agents::HandoverKind::Comments(a.unresolved),
+                )
+            }))
+            .collect::<Vec<_>>()
+        {
+            self.agents
+                .cfg
+                .note_handover(kyde_config::agents::Handover {
+                    space: space.clone(),
+                    number: a.pr.number,
+                    title: a.pr.title.clone(),
+                    branch: a.pr.head.clone(),
+                    what,
+                    at,
+                });
+        }
+        self.agents_save(cx);
+        // No `gh` from a test run (a review checks its PR out with it): tests see the record.
+        if cfg!(test) {
+            return;
+        }
         for (space, a) in review {
             self.agents_start_review(space, a.pr, false, cx);
         }
@@ -4841,16 +4883,26 @@ impl Kyde {
                 .await;
             this.update(cx, |this, cx| match r {
                 Ok((list, gone, closed)) => {
+                    #[cfg(feature = "terminal")]
+                    this.agents
+                        .pr_read
+                        .insert(space.clone(), (Instant::now(), None));
                     this.agents_drop_prs(&space, &gone, cx);
                     this.agents_forget_asked(&space, &closed, cx);
                     this.agents_set_pr_activity(space, list, cx);
                 }
-                Err(_) =>
-                {
+                Err(e) => {
                     #[cfg(feature = "terminal")]
-                    if this.agents.bulk_checking.remove(&space) {
+                    {
+                        let why = crate::agents::git_reason(&e.to_string()).to_string();
+                        this.agents
+                            .pr_read
+                            .insert(space.clone(), (Instant::now(), Some(why)));
+                        this.agents.bulk_checking.remove(&space);
                         cx.notify();
                     }
+                    #[cfg(not(feature = "terminal"))]
+                    let _ = e;
                 }
             })
             .ok();
@@ -5644,6 +5696,7 @@ impl Kyde {
                     )
                     .into_any_element(),
             );
+            out.extend(self.render_watch_evidence(s, cx));
         }
         out.push(sub("Pull requests").into_any_element());
         if watched.is_empty() {
@@ -5710,6 +5763,128 @@ impl Kyde {
             );
         }
         out
+    }
+
+    /// Under a project on the Something new screen, the evidence that watching is at work:
+    /// when GitHub was last checked and what it found (or why it couldn't be), then what was
+    /// handed to agents by itself, newest first — each opens its worktree.
+    #[cfg(feature = "terminal")]
+    fn render_watch_evidence(&self, s: &Space, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
+        let t = theme::get();
+        let fs = t.ui_font_size;
+        // In line with the project's name, past its checkbox.
+        let indent = px(14.0 + 8.0);
+        let mut out = Vec::new();
+        if s.watch_prs {
+            let (line, failed) = self.agents_watch_status(&s.path);
+            out.push(
+                div()
+                    .debug_selector(|| "watch-status".into())
+                    .ml(indent)
+                    .px_1()
+                    .text_size(px(fs - 1.0))
+                    .text_color(if failed {
+                        t.status_conflict
+                    } else {
+                        t.line_number
+                    })
+                    .child(line)
+                    .into_any_element(),
+            );
+        }
+        let now = crate::agents::now_secs();
+        let shown = self
+            .agents
+            .cfg
+            .handovers
+            .iter()
+            .rev()
+            .filter(|h| h.space == s.path)
+            .take(HANDOVERS_SHOWN);
+        for (i, h) in shown.enumerate() {
+            let what = handover_line(h);
+            let folder = format!("pr-{}", h.number);
+            let wt =
+                self.agents_find_worktree(&s.path, |branch, f| branch == h.branch || f == folder);
+            out.push(
+                div()
+                    .id(SharedString::from(format!(
+                        "watch-handover-{}-{i}",
+                        s.path.display()
+                    )))
+                    .debug_selector(|| "watch-handover".into())
+                    .ml(indent)
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .px_1()
+                    .rounded_md()
+                    .text_size(px(fs - 1.0))
+                    .child(div().flex_1().min_w_0().truncate().child(what))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(t.line_number)
+                            .child(crate::agents::ago_text(now - h.at)),
+                    )
+                    .when_some(wt, |d, wt| {
+                        d.cursor_pointer()
+                            .hover(|d| d.bg(t.bg_mid))
+                            .tooltip(ui::tip("Open its worktree"))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _e, _w, cx| {
+                                    this.agents.side_tab = SideTab::Code;
+                                    this.agents_select(wt.clone(), cx);
+                                }),
+                            )
+                    })
+                    .into_any_element(),
+            );
+        }
+        out
+    }
+
+    /// What the Something new screen says of watched project `space`'s reads of GitHub, and
+    /// whether it's a failure: being checked now, when it last was and what it found, or why
+    /// it couldn't be.
+    #[cfg(feature = "terminal")]
+    pub(crate) fn agents_watch_status(&self, space: &Path) -> (String, bool) {
+        let asked_at = self.agents.pr_activity_at.get(space);
+        let read = self.agents.pr_read.get(space);
+        if asked_at.is_some_and(|q| read.is_none_or(|(at, _)| at < q)) {
+            return ("Checking GitHub…".into(), false);
+        }
+        let Some((at, why)) = read else {
+            return ("Not checked yet".into(), false);
+        };
+        let ago = crate::agents::ago_text(i64::try_from(at.elapsed().as_secs()).unwrap_or(0));
+        if let Some(why) = why {
+            return (format!("Couldn't check GitHub {ago}: {why}"), true);
+        }
+        let list = self
+            .agents
+            .pr_activity
+            .get(space)
+            .map_or(&[][..], Vec::as_slice);
+        let (mine, asked) = (
+            list.iter().filter(|a| a.mine).count(),
+            list.iter().filter(|a| a.asked).count(),
+        );
+        let mut found = Vec::new();
+        if mine > 0 {
+            found.push(format!("{mine} of yours open"));
+        }
+        if asked > 0 {
+            found.push(format!("{asked} with your review asked for"));
+        }
+        let found = if found.is_empty() {
+            "no open pull requests of yours or asked of you".to_string()
+        } else {
+            found.join(", ")
+        };
+        (format!("Checked GitHub {ago} — {found}"), false)
     }
 
     /// Hand worktree `wt`'s queued feedback over if its agent can take it now: one that's
@@ -12166,6 +12341,25 @@ impl Outstanding {
     /// Whether there's anything for an agent (or you) on it still.
     pub(crate) fn pending(self) -> bool {
         !matches!(self, Self::Reviewed | Self::Clear)
+    }
+}
+
+/// How many of a project's hand-overs the Something new screen lists under it.
+#[cfg(feature = "terminal")]
+const HANDOVERS_SHOWN: usize = 5;
+
+/// A hand-over in a line: "Started a review of #12 Fix the login".
+#[cfg(feature = "terminal")]
+fn handover_line(h: &kyde_config::agents::Handover) -> String {
+    use kyde_config::agents::HandoverKind;
+    let pr = format!("#{} {}", h.number, h.title);
+    match h.what {
+        HandoverKind::Review => format!("Started a review of {pr}"),
+        HandoverKind::Rereview => format!("Started a re-review of {pr} — new commits"),
+        HandoverKind::Comments(k) => format!(
+            "Handed {k} unresolved thread{} on {pr} to its agent",
+            if k == 1 { "" } else { "s" }
+        ),
     }
 }
 
