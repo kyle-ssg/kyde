@@ -237,10 +237,12 @@ pub struct AgentsCfg {
     /// as it does one GitHub asked you to review, until it's closed.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub asked: std::collections::BTreeMap<String, Asked>,
-    /// A review fixes the small issues it finds itself — pushes them and notes each on its
-    /// line in a resolved comment ([`FIXES`]); anything bigger stays in its review.
-    #[serde(default)]
-    pub review_fixes: bool,
+    /// A review sure of its verdict acts on it itself ([`ACT`]): fixes the small issues (pushed,
+    /// each noted on its line in a resolved comment), leaves anything bigger in a review
+    /// comment for its author, and approves what's good to merge. One that isn't sure still
+    /// asks you; off, every review only reports to you.
+    #[serde(default = "yes")]
+    pub review_act: bool,
     /// What watching handed to agents by itself, oldest first — the newest
     /// [`HANDOVERS_KEPT`] of each project ([`Self::note_handover`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -386,14 +388,18 @@ each: file:line, why it matters, and how sure you are. ",
     " Don't push, comment on GitHub, or change code unless I ask."
 );
 
-/// Added to a review's prompt when reviews fix small issues ([`AgentsCfg::review_fixes`]) —
+/// Added to a review's prompt when reviews act on their verdict ([`AgentsCfg::review_act`]) —
 /// the exception to its "don't push or comment"; `{number}` is filled in with the rest.
-pub const FIXES: &str = "One exception to that: fix the small issues yourself — a typo, an \
-obvious off-by-one, a missing check, a failing lint — each a few lines and clearly right. Commit \
-each fix on its own and push it to this branch, then note it on the line you changed with \
-`\"$KYDE_BIN\" pr fixed {number} <file>:<line> \"<what you changed and why>\"` (it leaves a \
-review comment there and resolves it). Don't fix anything bigger, or anything that's a judgment \
-call: leave those in your review for the author.";
+pub const ACT: &str = "The exception: once you're sure of your verdict — every finding \
+verified, none of it a call that's mine — act on it yourself instead of asking me. Fix the small \
+issues: a typo, an obvious off-by-one, a missing check, a failing lint — each a few lines and \
+clearly right. Commit each fix on its own and push it to this branch, then note it on the line \
+you changed with `\"$KYDE_BIN\" pr fixed {number} <file>:<line> \"<what you changed and why>\"` \
+(it leaves a review comment there and resolves it). Leave anything bigger to its author, in one \
+review comment: `gh pr review {number} --comment` with each issue (file:line, and why) in its \
+body. If nothing bigger is left and you're confident it's good to merge, approve it instead: \
+`gh pr review {number} --approve`, any nits in its body. Then tell me in one line what you did. \
+If you're not sure, do none of this: tell me what's holding you back, or ask me as above.";
 
 /// The standard prompt for reviewing a pull request again.
 pub const REREVIEW_PROMPT: &str = concat!(
@@ -542,7 +548,7 @@ impl Default for AgentsCfg {
             pr_acted: std::collections::BTreeMap::new(),
             pr_follow: true,
             asked: std::collections::BTreeMap::new(),
-            review_fixes: false,
+            review_act: true,
             handovers: Vec::new(),
         }
     }
@@ -619,21 +625,22 @@ impl AgentsCfg {
     }
 
     /// A review's prompt: `template` (a review or re-review one) with `values` filled in, and
-    /// — when [`Self::review_fixes`] is on, whatever the template — told to fix small issues
-    /// itself ([`FIXES`]).
+    /// — when [`Self::review_act`] is on, whatever the template — told to act on its verdict
+    /// once it's sure ([`ACT`]).
     ///
     /// ```
     /// use kyde_config::agents::AgentsCfg;
     /// let mut cfg = AgentsCfg::default();
-    /// assert_eq!(cfg.review_text("Review #{number}.", &[("number", "7")]), "Review #7.");
-    /// cfg.review_fixes = true;
     /// let p = cfg.review_text("Review #{number}.", &[("number", "7")]);
     /// assert!(p.starts_with("Review #7. ") && p.contains("pr fixed 7 <file>:<line>"));
+    /// assert!(p.contains("gh pr review 7 --comment") && p.contains("gh pr review 7 --approve"));
+    /// cfg.review_act = false;
+    /// assert_eq!(cfg.review_text("Review #{number}.", &[("number", "7")]), "Review #7.");
     /// ```
     #[must_use]
     pub fn review_text(&self, template: &str, values: &[(&str, &str)]) -> String {
-        if self.review_fixes {
-            fill(&format!("{template} {FIXES}"), values)
+        if self.review_act {
+            fill(&format!("{template} {ACT}"), values)
         } else {
             fill(template, values)
         }

@@ -960,17 +960,18 @@ impl Kyde {
                 cx,
             ))
             .child(toggle(
-                "agents-review-fixes",
-                cfg.review_fixes,
-                "Reviews fix small issues themselves",
-                |c| c.review_fixes = !c.review_fixes,
+                "agents-review-act",
+                cfg.review_act,
+                "Reviews act on what they find once they're sure",
+                |c| c.review_act = !c.review_act,
                 cx,
             ))
             .child(div().pl(px(26.0)).text_color(t.line_number).child(
-                "A typo, an obvious off-by-one, a missing check, a failing lint: committed and \
-                 pushed to the pull request's branch, each noted on its line in a comment \
-                 that's resolved at once. Anything bigger — or a judgment call — stays in the \
-                 review for its author.",
+                "A typo, an obvious off-by-one, a missing check, a failing lint: fixed, pushed \
+                 to the pull request's branch and noted on its line. Anything bigger: left in a \
+                 review comment for its author. Nothing left: approved. A review that isn't \
+                 sure, or that turns on a call of yours, asks you instead; off, reviews only \
+                 report to you.",
             ))
             .child(
                 div()
