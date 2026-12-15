@@ -1275,6 +1275,11 @@ impl Kyde {
                                 // Made to act on review comments: on every one queued by now.
                                 let prompt = this.agents_feedback_take(&path).unwrap_or(s.prompt);
                                 this.agents_new_tab_as(path.clone(), Some(prompt), Some(s.tab), cx);
+                                // A review's agent is on it now: the PR was reviewed at the
+                                // head it was handed.
+                                if let Some((n, head)) = s.review {
+                                    this.agents_note_acted(&space, n, false, head, cx);
+                                }
                             }
                             // Made for you to work in: its agent starts if you're still here.
                             None if this.agents.selected.as_ref() == Some(&path) => {
@@ -1298,14 +1303,14 @@ impl Kyde {
                         // Review comments waiting for it have nowhere to go.
                         #[cfg(feature = "terminal")]
                         this.agents.feedback.remove(&path);
-                        // …and nothing was handed over on its PR after all: offer it again (a
-                        // watched one is tried again by itself).
+                        // …and they weren't handed over after all: offer them again (a watched
+                        // PR is tried again by itself). A review is only noted once its agent
+                        // starts, so there's none to take back.
                         if let WtSource::Pr(n) = source {
                             let key = kyde_config::agents::pr_key(&space, n);
                             if let Some(p) = this.agents.cfg.pr_acted.get_mut(&key) {
-                                p.reviewed_head.clear();
                                 p.comments_at.clear();
-                                if !p.follow {
+                                if *p == kyde_config::agents::PrActed::default() {
                                     this.agents.cfg.pr_acted.remove(&key);
                                 }
                                 this.agents_save(cx);
@@ -1750,6 +1755,7 @@ impl Kyde {
             origin: format!("#{n} {}", issue.title),
             doing: format!("Setting up #{n}: {}", issue.title),
             focus: true,
+            review: None,
         };
         self.agents_create_worktree(space, folder, WtSource::NewBranch(branch), Some(start), cx);
     }
@@ -1764,21 +1770,18 @@ impl Kyde {
         focus: bool,
         cx: &mut Context<Self>,
     ) {
-        let state = self.agents_review_state(&space, &pr);
-        // A review starting (or starting over) covers the code as it stands now.
-        #[cfg(feature = "terminal")]
-        if !matches!(state, ReviewState::InProgress(_)) {
-            self.agents_mark_acted(&space, pr.number, false, cx);
-        }
-        match state {
+        match self.agents_review_state(&space, &pr) {
             // An agent is on it: just go there.
             ReviewState::InProgress(wt) => {
                 self.agents.side_tab = SideTab::Code;
                 self.agents_select(wt, cx);
                 return;
             }
-            // Reviewed before: pull the PR's latest commits in, then a fresh pass.
+            // Reviewed before: pull the PR's latest commits in, then a fresh pass — which
+            // covers the code as it stands now (its worktree is there, so its agent starts).
             ReviewState::Done(wt) => {
+                #[cfg(feature = "terminal")]
+                self.agents_mark_acted(&space, pr.number, false, cx);
                 self.agents_rereview(wt, pr, focus, cx);
                 return;
             }
@@ -1787,12 +1790,20 @@ impl Kyde {
         let base = self.agents_base_name(&space);
         let prompt = self.agents_review_prompt(self.agents.cfg.review_prompt(), &pr, &base);
         let n = pr.number;
+        // Noted as reviewed at the head it's handed once its agent starts.
+        let head = self
+            .agents
+            .pr_activity
+            .get(&space)
+            .and_then(|l| l.iter().find(|a| a.pr.number == n))
+            .map(|a| a.head_oid.clone());
         let start = WtStart {
             prompt,
             tab: format!("Review #{n}"),
             origin: format!("Review #{n}: {}", pr.title),
             doing: format!("Setting up a review of #{n}: {}", pr.title),
             focus,
+            review: head.map(|h| (n, h)),
         };
         self.agents_create_worktree(space, format!("pr-{n}"), WtSource::Pr(n), Some(start), cx);
     }
@@ -5049,7 +5060,8 @@ impl Kyde {
     /// What was handed to agents on `space`'s PRs before Kyde kept a record of it (`pr_acted`,
     /// since 2.26.0), recovered off the UI thread so the bulk button doesn't offer it all
     /// again: another's PR whose review worktree already holds its head commit was reviewed
-    /// at it; your own PR's comments were last actioned when its worktree's agent was last
+    /// at it — if Kyde finished setting that worktree up, its agent started (it has an
+    /// origin); your own PR's comments were last actioned when its worktree's agent was last
     /// given the review-feedback prompt for it. Each PR is looked at once a run (again later
     /// while its worktree isn't known yet); nothing found → nothing recorded, so it's offered.
     #[cfg(feature = "terminal")]
@@ -5074,6 +5086,11 @@ impl Kyde {
                 continue;
             };
             self.agents.pr_recovered.insert(key);
+            // One left half-made by a quit, or your own checkout of the PR's branch, was never
+            // handed a review.
+            if review && !self.agents.cfg.origins.contains_key(&wt) {
+                continue;
+            }
             jobs.push((a.pr.number, wt, review.then(|| a.head_oid.clone())));
         }
         if jobs.is_empty() {
@@ -6108,6 +6125,7 @@ impl Kyde {
                 origin: format!("Comments on #{n}: {}", pr.title),
                 doing: format!("Setting up #{n} to act on its review comments"),
                 focus: clicked,
+                review: None,
             };
             self.agents_create_worktree(space, format!("pr-{n}"), WtSource::Pr(n), Some(start), cx);
             return;
