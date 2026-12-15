@@ -1828,6 +1828,11 @@ struct WtStart {
     /// Take you to it while it's set up (else it's set up out of sight: Kyde following up
     /// on a pull request by itself).
     focus: bool,
+    /// A review's pull request and the head commit it's handed: noted as reviewed once its
+    /// agent starts, not before — a setup that never finishes (Kyde quit meanwhile) has
+    /// handed nothing over, so the PR is offered again.
+    #[cfg_attr(not(feature = "terminal"), allow(dead_code))]
+    review: Option<(u64, String)>,
 }
 
 /// What's being renamed in the Agents sidebar / tab strip.
@@ -9219,7 +9224,8 @@ mod gpui_smoke_tests {
 
     /// Reviews handed over before Kyde kept a record aren't offered again: a PR whose review
     /// worktree already holds its head commit counts as reviewed at it. One with commits its
-    /// worktree lacks, or no worktree at all, is still offered.
+    /// worktree lacks, no worktree at all, or one whose setup never finished (no origin: Kyde
+    /// quit before its agent started) is still offered.
     #[cfg(feature = "terminal")]
     #[gpui::test]
     fn agents_prs_bulk_recovers_reviews_from_before_the_record(cx: &mut TestAppContext) {
@@ -9227,8 +9233,8 @@ mod gpui_smoke_tests {
         let (handle, dir) = boot(cx);
         let wts = dir.with_extension("wts");
         let _ = std::fs::remove_dir_all(&wts);
-        let (pr7, pr9) = (wts.join("pr-7"), wts.join("pr-9"));
-        for wt in [&pr7, &pr9] {
+        let (pr7, pr9, pr10) = (wts.join("pr-7"), wts.join("pr-9"), wts.join("pr-10"));
+        for wt in [&pr7, &pr9, &pr10] {
             git(
                 &dir,
                 &["worktree", "add", "-q", "--detach", wt.to_str().unwrap()],
@@ -9264,7 +9270,7 @@ mod gpui_smoke_tests {
                 k.agents.cfg.setup_done = true;
                 k.agents.cfg.spaces = vec![kyde_config::agents::Space {
                     path: dir.clone(),
-                    worktrees: vec![pr7.clone(), pr9.clone()],
+                    worktrees: vec![pr7.clone(), pr9.clone(), pr10.clone()],
                     ..Default::default()
                 }];
                 k.switch_mode(Mode::Agents, cx);
@@ -9274,6 +9280,18 @@ mod gpui_smoke_tests {
         let newer = "89abcdef89abcdef89abcdef89abcdef89abcdef";
         handle
             .update(cx, |k, _w, cx| {
+                // pr-7's and pr-9's agents started (by the paths git lists them at); pr-10's
+                // setup never finished.
+                let started: Vec<PathBuf> = k.agents.cfg.spaces[0]
+                    .worktrees
+                    .iter()
+                    .filter(|w| w.ends_with("pr-7") || w.ends_with("pr-9"))
+                    .cloned()
+                    .collect();
+                assert_eq!(started.len(), 2);
+                for wt in started {
+                    k.agents.cfg.origins.insert(wt, "Review".into());
+                }
                 // Seeded, so nothing asks GitHub.
                 k.agents
                     .gh_fetched
@@ -9281,7 +9299,7 @@ mod gpui_smoke_tests {
                 k.agents.git_spaces.insert(dir.clone());
                 k.agents_set_pr_activity(
                     dir.clone(),
-                    vec![pr(7, &head), pr(8, &head), pr(9, newer)],
+                    vec![pr(7, &head), pr(8, &head), pr(9, newer), pr(10, &head)],
                     cx,
                 );
             })
@@ -9291,7 +9309,7 @@ mod gpui_smoke_tests {
             .update(cx, |k, _w, _cx| {
                 let b = k.agents_bulk_targets();
                 let review: Vec<u64> = b.review.iter().map(|(_, a)| a.pr.number).collect();
-                assert_eq!(review, vec![8, 9]);
+                assert_eq!(review, vec![8, 9, 10]);
                 let key = kyde_config::agents::pr_key(&dir, 7);
                 assert_eq!(k.agents.cfg.pr_acted[&key].reviewed_head, head);
             })
