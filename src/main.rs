@@ -8967,17 +8967,26 @@ mod gpui_smoke_tests {
                     .review
                     .push((other, pr(8, false, true, "o8", 0, "")));
                 k.agents.bulk_skip.insert((false, dir.clone(), 1));
-                k.agents_bulk_tick_project(&dir);
+                k.agents_bulk_tick_project(&dir, cx);
                 assert_eq!(
                     k.agents_bulk_ticked().0.len(),
                     3,
                     "the project's ticked again"
                 );
-                k.agents_bulk_tick_project(&dir);
+                k.agents_bulk_tick_project(&dir, cx);
                 let (review, comments) = k.agents_bulk_ticked();
                 assert_eq!((numbers(&review), comments.len()), (vec![8], 0));
                 k.agents.bulk.review.pop();
-                k.agents.bulk_skip.clear();
+                // Left unticked, the project starts so the next time the screen opens…
+                k.agents_prs_close(cx);
+                k.agents_bulk_open(cx);
+                let (review, comments) = k.agents_bulk_ticked();
+                assert_eq!((review.len(), comments.len()), (0, 0), "kept unticked");
+                // …until it's ticked again.
+                k.agents_bulk_tick_project(&dir, cx);
+                k.agents_prs_close(cx);
+                k.agents_bulk_open(cx);
+                assert_eq!(k.agents_bulk_ticked().0.len(), 2, "ticked: forgotten");
                 // Untick #1's review: the run leaves it out.
                 k.agents.bulk_skip.insert((false, dir.clone(), 1));
                 let (review, _) = k.agents_bulk_ticked();
@@ -9021,6 +9030,36 @@ mod gpui_smoke_tests {
                 assert!(!k.agents.prs_screen, "Escape leaves the screen");
             })
             .unwrap();
+    }
+
+    /// A titled tooltip whose text runs to a second line is as tall as what it holds (a
+    /// tooltip is laid out with no width to fill, so the text has to be measured wrapped).
+    /// In a window of its own: the hover delay moves the clock, which a `Kyde` window's
+    /// pending saves would ride into the config the other tests share.
+    #[gpui::test]
+    fn titled_tip_is_as_tall_as_its_wrapped_text(cx: &mut TestAppContext) {
+        struct Host;
+        impl Render for Host {
+            fn render(&mut self, _w: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .id("host")
+                    .debug_selector(|| "host".into())
+                    .size(px(40.0))
+                    .tooltip(ui::tip_titled("Title", "several words of text ".repeat(8)))
+            }
+        }
+        let (_host, vcx) = cx.add_window_view(|_w, _cx| Host);
+        let host = vcx.debug_bounds("host").expect("the hovered element");
+        vcx.simulate_mouse_move(host.center(), None, gpui::Modifiers::none());
+        vcx.executor()
+            .advance_clock(std::time::Duration::from_secs(1));
+        vcx.run_until_parked();
+        let line = vcx.debug_bounds("tip-title").expect("the tooltip").size;
+        let text = vcx.debug_bounds("tip-text").expect("its text").size;
+        assert!(
+            text.height >= line.height * 2.0,
+            "wrapped text in a box one line tall: {text:?} against a line of {line:?}"
+        );
     }
 
     /// Watching: what's new on a PR handed over from the window with "keep watching" ticked

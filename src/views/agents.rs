@@ -5049,8 +5049,8 @@ impl Kyde {
         self.agents_follow_up(&space, cx);
         // Read again for the bulk window: it shows what came back (unticked rows stay so).
         #[cfg(feature = "terminal")]
-        if self.agents.bulk_checking.remove(&space) && self.agents.prs_screen {
-            self.agents.bulk = self.agents_bulk_targets();
+        if self.agents.bulk_checking.remove(&space) {
+            self.agents_prs_relist();
         }
         #[cfg(feature = "terminal")]
         self.agents_recover_acted(space, cx);
@@ -5164,10 +5164,11 @@ impl Kyde {
     /// but for a re-read the click asked for, `agents_bulk_reread`), and what's watched.
     #[cfg(feature = "terminal")]
     pub(crate) fn agents_bulk_open(&mut self, cx: &mut Context<Self>) {
-        self.agents.bulk = self.agents_bulk_targets();
+        self.agents.bulk = BulkTargets::default();
         self.agents.bulk_skip.clear();
         self.agents.bulk_folded.clear();
         self.agents.prs_screen = true;
+        self.agents_prs_relist();
         self.agents.focus_pending = true;
         cx.notify();
     }
@@ -5182,12 +5183,33 @@ impl Kyde {
         cx.notify();
     }
 
-    /// What's watched changed with the Pull Requests screen up: what's new on it moves
-    /// between its lists (unticked rows stay so).
+    /// The Pull Requests screen's list of what's new, read afresh while it's up — as it
+    /// opens, as GitHub answers, as what's watched changes. Unticked rows stay so, and a row
+    /// new to the list comes in ticked unless its project was left unticked
+    /// ([`Space::untick_prs`]).
     #[cfg(feature = "terminal")]
     fn agents_prs_relist(&mut self) {
-        if self.agents.prs_screen {
-            self.agents.bulk = self.agents_bulk_targets();
+        if !self.agents.prs_screen {
+            return;
+        }
+        let unticked: Vec<PathBuf> = self
+            .agents
+            .cfg
+            .spaces
+            .iter()
+            .filter(|s| s.untick_prs)
+            .map(|s| s.path.clone())
+            .collect();
+        let listed: std::collections::HashSet<_> = unticked
+            .iter()
+            .flat_map(|p| self.agents_bulk_keys(p))
+            .collect();
+        self.agents.bulk = self.agents_bulk_targets();
+        for p in &unticked {
+            let new = self.agents_bulk_keys(p);
+            self.agents
+                .bulk_skip
+                .extend(new.into_iter().filter(|k| !listed.contains(k)));
         }
     }
 
@@ -5209,7 +5231,7 @@ impl Kyde {
     /// A project's select-all in the bulk window: all its rows ticked → untick them all, else
     /// tick them all (as a folder's checkbox in the commit tree).
     #[cfg(feature = "terminal")]
-    pub(crate) fn agents_bulk_tick_project(&mut self, space: &Path) {
+    pub(crate) fn agents_bulk_tick_project(&mut self, space: &Path, cx: &mut Context<Self>) {
         let keys = self.agents_bulk_keys(space);
         if keys.iter().all(|k| !self.agents.bulk_skip.contains(k)) {
             self.agents.bulk_skip.extend(keys);
@@ -5217,6 +5239,41 @@ impl Kyde {
             for k in &keys {
                 self.agents.bulk_skip.remove(k);
             }
+        }
+        self.agents_bulk_remember(space, cx);
+    }
+
+    /// One row's checkbox in the bulk window.
+    #[cfg(feature = "terminal")]
+    fn agents_bulk_tick_row(&mut self, key: (bool, PathBuf, u64), cx: &mut Context<Self>) {
+        let space = key.1.clone();
+        if !self.agents.bulk_skip.remove(&key) {
+            self.agents.bulk_skip.insert(key);
+        }
+        self.agents_bulk_remember(&space, cx);
+    }
+
+    /// Project `space` as its rows in the bulk window were just left, kept for the next time
+    /// the screen opens: none of them ticked → it starts unticked, all of them → ticked
+    /// again. Some of each says nothing about the project, so what's kept stays.
+    #[cfg(feature = "terminal")]
+    fn agents_bulk_remember(&mut self, space: &Path, cx: &mut Context<Self>) {
+        let keys = self.agents_bulk_keys(space);
+        let skipped = keys
+            .iter()
+            .filter(|k| self.agents.bulk_skip.contains(*k))
+            .count();
+        let untick = match skipped {
+            0 => false,
+            n if n == keys.len() => true,
+            _ => return,
+        };
+        let Some(s) = self.agents.cfg.spaces.iter_mut().find(|s| s.path == space) else {
+            return;
+        };
+        if s.untick_prs != untick {
+            s.untick_prs = untick;
+            self.agents_save(cx);
         }
     }
 
@@ -5359,7 +5416,7 @@ impl Kyde {
                 cx.listener(move |this, _e, _w, cx| {
                     // Not the row's fold as well.
                     cx.stop_propagation();
-                    this.agents_bulk_tick_project(&space);
+                    this.agents_bulk_tick_project(&space, cx);
                     cx.notify();
                 })
             };
@@ -5505,9 +5562,7 @@ impl Kyde {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _e, _w, cx| {
-                            if !this.agents.bulk_skip.remove(&key) {
-                                this.agents.bulk_skip.insert(key.clone());
-                            }
+                            this.agents_bulk_tick_row(key.clone(), cx);
                             cx.notify();
                         }),
                     )
