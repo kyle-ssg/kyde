@@ -1604,6 +1604,12 @@ struct AgentsView {
             std::collections::HashMap<String, String>,
         ),
     >,
+    /// Per space, read with `merged`: each open pull request by its head branch — what a
+    /// worktree's row and Clean Up line name while its work is still up for review.
+    open_prs: std::collections::HashMap<
+        PathBuf,
+        std::collections::HashMap<String, kyde_git::github::PullRequest>,
+    >,
     /// A cleanup pass is gathering facts in the background.
     #[cfg(feature = "terminal")]
     sweeping: bool,
@@ -2253,6 +2259,7 @@ impl AgentsView {
             closed: std::collections::HashSet::new(),
             main_sync: std::collections::HashMap::new(),
             merged: std::collections::HashMap::new(),
+            open_prs: std::collections::HashMap::new(),
             #[cfg(feature = "terminal")]
             sweeping: false,
             #[cfg(feature = "terminal")]
@@ -10463,6 +10470,52 @@ mod gpui_smoke_tests {
                     k.agents_finished_worktrees().contains(&wt),
                     "merged and done, not looked at: the Clean Up window ticks it"
                 );
+            })
+            .unwrap();
+    }
+
+    /// A worktree whose pull request is still open says so in the Clean Up window, naming
+    /// it — not only that its agent isn't finished, which leaves you guessing why.
+    #[cfg(feature = "terminal")]
+    #[gpui::test]
+    fn agents_cleanup_names_the_open_pr_a_worktree_waits_on(cx: &mut TestAppContext) {
+        let (handle, dir) = boot(cx);
+        let wt = dir.with_extension("task");
+        git(
+            &dir,
+            &["worktree", "add", "-q", wt.to_str().unwrap(), "-b", "task"],
+        );
+        let wt = wt.canonicalize().unwrap();
+        handle
+            .update(cx, |k, _w, cx| {
+                k.agents.cfg.command = "true".into(); // never launch a real agent in tests
+                k.switch_mode(Mode::Agents, cx);
+                k.agents_add_space(dir.clone(), cx);
+                k.agents.cfg.spaces[0].worktrees.push(wt.clone());
+                k.agents_new_tab(wt.clone(), true, None, cx);
+                k.agents.git.insert(wt.clone(), agents::WtGit::default());
+                k.agents.branches.insert(wt.clone(), "task".into());
+                // It finished while you were away, and you haven't looked yet.
+                let t = &mut k.agents.tabs.get_mut(&wt).unwrap().tabs[0];
+                t.unseen = true;
+                t.shown = agents::AgentState::Unseen;
+                let pr = kyde_git::github::PullRequest {
+                    number: 600,
+                    title: "Receipts demos".into(),
+                    url: String::new(),
+                    author: String::new(),
+                    head: "task".into(),
+                    draft: false,
+                };
+                k.agents
+                    .open_prs
+                    .insert(dir.clone(), [("task".to_string(), pr)].into());
+                let (line, ticked, _) = k.agents_wt_cleanup(&wt);
+                assert_eq!(
+                    line,
+                    "PR #600 open — its agent is done — you haven't looked yet"
+                );
+                assert!(!ticked);
             })
             .unwrap();
     }

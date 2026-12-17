@@ -92,6 +92,9 @@ struct RawPr {
     head_ref_name: String,
     #[serde(default)]
     is_draft: bool,
+    /// From a fork: its branch name (often `main`) says nothing about a branch here.
+    #[serde(default)]
+    is_cross_repository: bool,
 }
 
 /// The `gh` CLI: on `PATH`, else the usual install spots — a GUI-launched app gets a bare
@@ -1281,6 +1284,50 @@ pub fn merged_heads(dir: &Path) -> Result<std::collections::HashMap<String, Stri
         .collect())
 }
 
+/// The open pull requests in `dir`'s repo (the most recent 100; ones from forks left out),
+/// by head branch: a worktree on one of those branches still has its work up for review.
+pub fn open_heads(dir: &Path) -> Result<std::collections::HashMap<String, PullRequest>> {
+    let raw = gh(
+        dir,
+        &[
+            "pr",
+            "list",
+            "--state",
+            "open",
+            "--limit",
+            "100",
+            "--json",
+            "number,title,url,author,headRefName,isDraft,isCrossRepository",
+        ],
+    )?;
+    parse_open_heads(&raw)
+}
+
+/// Parse [`open_heads`]' `gh pr list` JSON. `gh` lists the newest first: a branch with two
+/// open pull requests keeps its latest.
+fn parse_open_heads(raw: &str) -> Result<std::collections::HashMap<String, PullRequest>> {
+    let prs: Vec<RawPr> = serde_json::from_str(raw).map_err(|source| GitError::Json {
+        what: "gh pr list --state open".into(),
+        source,
+    })?;
+    Ok(prs
+        .into_iter()
+        .rev()
+        .filter(|r| !r.is_cross_repository)
+        .map(|r| {
+            let pr = PullRequest {
+                number: r.number,
+                title: r.title,
+                url: r.url,
+                author: r.author.map(|a| a.login).unwrap_or_default(),
+                head: r.head_ref_name,
+                draft: r.is_draft,
+            };
+            (pr.head.clone(), pr)
+        })
+        .collect())
+}
+
 /// Pull request `number`'s changes as a unified diff (`gh pr diff`, no checkout needed).
 pub fn pr_diff(dir: &Path, number: u64) -> Result<String> {
     gh(
@@ -2415,6 +2462,21 @@ pub fn reply_to_thread(dir: &Path, number: u64, root: u64, body: &str) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A fork's pull request names its own branch (often `main`): it must not read as the
+    /// open pull request of this repo's branch of that name.
+    #[test]
+    fn open_heads_leave_out_forks() {
+        let raw = r#"[
+            {"number":7,"title":"Fork's fix","url":"u7","author":{"login":"x"},
+             "headRefName":"main","isDraft":false,"isCrossRepository":true},
+            {"number":6,"title":"Receipts demos","url":"u6","author":{"login":"me"},
+             "headRefName":"chore/demos","isDraft":true,"isCrossRepository":false}
+        ]"#;
+        let heads = parse_open_heads(raw).unwrap();
+        assert!(!heads.contains_key("main"));
+        assert_eq!(heads["chore/demos"].number, 6);
+    }
 
     #[test]
     fn find_bin_reaches_past_a_bare_gui_path() {
