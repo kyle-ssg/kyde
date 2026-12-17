@@ -33,11 +33,48 @@ pub struct TitledTip {
     pub text: SharedString,
 }
 
+/// The widest a [`TitledTip`] gets before its text wraps.
+const TITLED_MAX_W: f32 = 360.0;
+
 impl gpui::Render for TitledTip {
-    fn render(&mut self, _w: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme::get();
+        let family = theme::font::ui_family();
+        let size = px(t.ui_font_size);
+        // A tooltip is laid out with no width to fill, so text under a mere `max_w` is
+        // measured on one line and then painted wrapped — out of the bottom of its box. A
+        // width of its own (the text's, up to the most it gets) has it measured as painted.
+        let line_w = |text: &SharedString, weight| {
+            let font = gpui::Font {
+                weight,
+                ..gpui::font(family)
+            };
+            text.lines()
+                .map(|line| {
+                    let run = gpui::TextRun {
+                        len: line.len(),
+                        font: font.clone(),
+                        color: gpui::Hsla::default(),
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    };
+                    let line = SharedString::from(line.to_string());
+                    f32::from(
+                        window
+                            .text_system()
+                            .shape_line(line, size, &[run], None)
+                            .width,
+                    )
+                })
+                .fold(0.0, f32::max)
+        };
+        let text_w = line_w(&self.title, gpui::FontWeight::SEMIBOLD)
+            .max(line_w(&self.text, gpui::FontWeight::default()));
+        // The padding (8 px a side) and the border, and a pixel so a fit never wraps.
+        let w = (text_w + 16.0 + 2.0 + 1.0).ceil().min(TITLED_MAX_W);
         div()
-            .max_w(px(360.0))
+            .w(px(w))
             .px_2()
             .py_1()
             .rounded_md()
@@ -45,18 +82,24 @@ impl gpui::Render for TitledTip {
             .border_1()
             .border_color(t.divider)
             .text_color(t.text)
-            .font_family(theme::font::ui_family())
-            .text_size(px(t.ui_font_size))
+            .font_family(family)
+            .text_size(size)
             .shadow_lg()
             .flex()
             .flex_col()
             .gap_0p5()
             .child(
                 div()
+                    .debug_selector(|| "tip-title".into())
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .child(self.title.clone()),
             )
-            .child(div().text_color(t.secondary_text).child(self.text.clone()))
+            .child(
+                div()
+                    .debug_selector(|| "tip-text".into())
+                    .text_color(t.secondary_text)
+                    .child(self.text.clone()),
+            )
     }
 }
 

@@ -40,6 +40,10 @@ pub struct Space {
     /// Kyde sees them — none of it waits to be handed over.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub watch_prs: bool,
+    /// Left unticked on the Something new screen: its pull requests start unticked there,
+    /// each time the screen opens, until the project is ticked again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub untick_prs: bool,
 }
 
 /// A named group of spaces in the sidebar ("Work", "Personal"): it folds away and drags as

@@ -8952,6 +8952,17 @@ mod gpui_smoke_tests {
         let bulk = vcx
             .debug_bounds("agents-bulk")
             .expect("the bulk PR button, on every tab");
+        // Its tooltip's text runs to a second line: the box is as tall as what it holds.
+        vcx.simulate_mouse_move(bulk.center(), None, gpui::Modifiers::none());
+        vcx.executor()
+            .advance_clock(std::time::Duration::from_secs(1));
+        vcx.run_until_parked();
+        let line = vcx.debug_bounds("tip-title").expect("the tooltip").size;
+        let text = vcx.debug_bounds("tip-text").expect("its text").size;
+        assert!(
+            text.height >= line.height * 2.0,
+            "wrapped text in a box one line tall: {text:?} against a line of {line:?}"
+        );
         vcx.simulate_click(bulk.center(), gpui::Modifiers::none());
         vcx.run_until_parked();
         handle
@@ -8967,17 +8978,26 @@ mod gpui_smoke_tests {
                     .review
                     .push((other, pr(8, false, true, "o8", 0, "")));
                 k.agents.bulk_skip.insert((false, dir.clone(), 1));
-                k.agents_bulk_tick_project(&dir);
+                k.agents_bulk_tick_project(&dir, cx);
                 assert_eq!(
                     k.agents_bulk_ticked().0.len(),
                     3,
                     "the project's ticked again"
                 );
-                k.agents_bulk_tick_project(&dir);
+                k.agents_bulk_tick_project(&dir, cx);
                 let (review, comments) = k.agents_bulk_ticked();
                 assert_eq!((numbers(&review), comments.len()), (vec![8], 0));
                 k.agents.bulk.review.pop();
-                k.agents.bulk_skip.clear();
+                // Left unticked, the project starts so the next time the screen opens…
+                k.agents_prs_close(cx);
+                k.agents_bulk_open(cx);
+                let (review, comments) = k.agents_bulk_ticked();
+                assert_eq!((review.len(), comments.len()), (0, 0), "kept unticked");
+                // …until it's ticked again.
+                k.agents_bulk_tick_project(&dir, cx);
+                k.agents_prs_close(cx);
+                k.agents_bulk_open(cx);
+                assert_eq!(k.agents_bulk_ticked().0.len(), 2, "ticked: forgotten");
                 // Untick #1's review: the run leaves it out.
                 k.agents.bulk_skip.insert((false, dir.clone(), 1));
                 let (review, _) = k.agents_bulk_ticked();
