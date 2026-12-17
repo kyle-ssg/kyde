@@ -1651,6 +1651,9 @@ struct AgentsView {
     find: AgentFind,
     /// Worktrees being checked out — each a pending row, and a setup screen when selected.
     creating: Vec<Creating>,
+    /// Review worktrees being brought up to their PR's latest commits, until the re-review's
+    /// tab starts — on it meanwhile, so no second re-review starts beside it.
+    rereviewing: std::collections::HashSet<PathBuf>,
     /// A project / worktree row being dragged to a new place in the sidebar.
     drag: Option<SideDrag>,
     /// A tab (by id) being dragged to a new place in its worktree's strip.
@@ -1995,6 +1998,9 @@ struct AgentTab {
     /// A prompt has been submitted here (the first one triggers a quick title read). Output
     /// before that (a banner, a resume's replay) isn't "unseen".
     prompted: bool,
+    /// When a prompt was last sent to it in its pane — typed, or a quick action — rather than
+    /// the task it started with (that one comes on its command line): you're talking to it.
+    talked: Option<std::time::Instant>,
     /// It holds real work — started on a task, resumed, or prompted — so the "never used"
     /// cleanup rule leaves it alone.
     used: bool,
@@ -2286,6 +2292,7 @@ impl AgentsView {
             #[cfg(feature = "terminal")]
             find: AgentFind::default(),
             creating: Vec::new(),
+            rereviewing: std::collections::HashSet::new(),
             drag: None,
             #[cfg(feature = "terminal")]
             tab_drag: ui::reorder::Reorder::default(),
@@ -9182,6 +9189,117 @@ mod gpui_smoke_tests {
                 k.agents_drop_prs(&dir, &[1], cx);
                 assert!(!k.agents.cfg.pr_acted.contains_key(&key(1)));
                 assert_eq!(k.agents_watched_prs(&dir), vec![3, 4]);
+            })
+            .unwrap();
+    }
+
+    /// New commits on a watched PR wait while its review's agent is on it — working, just
+    /// started on its task, or being talked to — and are re-reviewed by themselves once it's
+    /// done, even with its tab still open; the re-review takes over from the finished tabs
+    /// no one talked to.
+    #[cfg(feature = "terminal")]
+    #[gpui::test]
+    fn agents_watched_pr_rereviewed_once_its_review_tab_is_done(cx: &mut TestAppContext) {
+        use kyde_config::agents::HandoverKind;
+        use kyde_git::github::{PrActivity, PullRequest};
+        let (handle, dir) = boot(cx);
+        handle
+            .update(cx, |k, _w, cx| {
+                k.agents.cfg.command = "true".into(); // never launch a real agent in tests
+                k.switch_mode(Mode::Agents, cx);
+                k.agents_add_space(dir.clone(), cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        handle
+            .update(cx, |k, _w, cx| {
+                k.agents_new_tab(dir.clone(), true, Some("Review #1".into()), cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        handle
+            .update(cx, |k, _w, cx| {
+                let pr = PrActivity {
+                    pr: PullRequest {
+                        number: 1,
+                        title: "t".into(),
+                        url: String::new(),
+                        author: "a".into(),
+                        head: "h1".into(),
+                        draft: false,
+                    },
+                    mine: false,
+                    asked: false,
+                    head_oid: "o1-new".into(),
+                    unresolved: 0,
+                    feedback_at: String::new(),
+                };
+                // The checkout is #1's review, reviewed at an older head, and watched.
+                k.agents.git_spaces.insert(dir.clone());
+                k.agents.branches.insert(dir.clone(), "h1".into());
+                k.agents.cfg.pr_acted.insert(
+                    kyde_config::agents::pr_key(&dir, 1),
+                    kyde_config::agents::PrActed {
+                        reviewed_head: "o1".into(),
+                        comments_at: String::new(),
+                        follow: true,
+                    },
+                );
+                // Off screen, so the re-review may close any of them.
+                k.agents.selected = None;
+                let now = std::time::Instant::now();
+                let set = |k: &mut Kyde,
+                           shown,
+                           hook: Option<agents::Hook>,
+                           talked: Option<std::time::Instant>| {
+                    for t in &mut k.agents.tabs.get_mut(&dir).unwrap().tabs {
+                        t.shown = shown;
+                        t.hook = hook.clone().map(|h| (h, now));
+                        t.talked = talked;
+                        t.last_active = now;
+                    }
+                };
+                let mut held = |k: &mut Kyde, why: &str| {
+                    k.agents_set_pr_activity(dir.clone(), vec![pr.clone()], cx);
+                    assert!(k.agents.cfg.handovers.is_empty(), "held: {why}");
+                };
+                set(
+                    k,
+                    agents::AgentState::Working,
+                    Some(agents::Hook::Working),
+                    None,
+                );
+                held(k, "it's working");
+                set(k, agents::AgentState::Idle, None, None);
+                held(k, "it's just started on its task");
+                set(
+                    k,
+                    agents::AgentState::Idle,
+                    Some(agents::Hook::Done),
+                    Some(now),
+                );
+                held(k, "you're talking to it");
+                assert!(
+                    k.agents_superseded_reviews(&dir).is_empty(),
+                    "yours to close"
+                );
+                set(k, agents::AgentState::Idle, Some(agents::Hook::Done), None);
+                k.agents_set_pr_activity(dir.clone(), vec![pr.clone()], cx);
+                let h = &k.agents.cfg.handovers;
+                assert_eq!(
+                    h.iter().map(|h| (h.number, h.what)).collect::<Vec<_>>(),
+                    vec![(1, HandoverKind::Rereview)],
+                    "its tab is still open, its agent done"
+                );
+                let review = k.agents.tabs[&dir]
+                    .tabs
+                    .iter()
+                    .find(|t| t.prompted)
+                    .map(|t| t.id.clone());
+                assert!(
+                    review.is_some_and(|id| k.agents_superseded_reviews(&dir).contains(&id)),
+                    "the re-review takes over from the finished review's tab"
+                );
             })
             .unwrap();
     }

@@ -1784,8 +1784,9 @@ impl Kyde {
         cx: &mut Context<Self>,
     ) {
         match self.agents_review_state(&space, &pr) {
-            // An agent is on it: just go there.
-            ReviewState::InProgress(wt) => {
+            // An agent is on it, or its finished review is still open with nothing new to
+            // look at: just go there.
+            ReviewState::InProgress(wt) | ReviewState::Open(wt) => {
                 self.agents.side_tab = SideTab::Code;
                 self.agents_select(wt, cx);
                 return;
@@ -1851,14 +1852,94 @@ impl Kyde {
         }
     }
 
-    /// Where a PR's review stands: no worktree yet, an agent working in one, or one with no
-    /// live agent (reviewed before).
+    /// Where a PR's review stands: no worktree yet, an agent on it, reviewed with its tab still
+    /// open and no commits since, or reviewed before.
     fn agents_review_state(&self, space: &Path, pr: &kyde_git::github::PullRequest) -> ReviewState {
         match self.agents_pr_worktree(space, pr) {
             None => ReviewState::None,
-            Some(wt) if self.agents_has_tabs(&wt) => ReviewState::InProgress(wt),
+            Some(wt) if self.agents_on_it(&wt) => ReviewState::InProgress(wt),
+            Some(wt) if self.agents_has_tabs(&wt) && !self.agents_pr_moved(space, pr.number) => {
+                ReviewState::Open(wt)
+            }
             Some(wt) => ReviewState::Done(wt),
         }
+    }
+
+    /// Whether PR `n` of `space` has commits its last review didn't see, as GitHub was last
+    /// read (not read yet: not that Kyde knows of).
+    fn agents_pr_moved(&self, space: &Path, n: u64) -> bool {
+        let Some(head) = self
+            .agents
+            .pr_activity
+            .get(space)
+            .and_then(|l| l.iter().find(|a| a.pr.number == n))
+        else {
+            return false;
+        };
+        self.agents
+            .cfg
+            .pr_acted
+            .get(&kyde_config::agents::pr_key(space, n))
+            .is_none_or(|p| p.reviewed_head != head.head_oid)
+    }
+
+    /// Whether an agent in worktree `wt` is still on something ([`Self::agents_tab_on_it`]),
+    /// a background agent is at work there, or its re-review is being set up. A review tab
+    /// left open once its agent finished isn't — so new commits on a watched PR still get
+    /// their re-review.
+    fn agents_on_it(&self, wt: &Path) -> bool {
+        if self.agents.rereviewing.contains(wt) {
+            return true;
+        }
+        #[cfg(feature = "terminal")]
+        {
+            self.agents
+                .tabs
+                .get(wt)
+                .is_some_and(|g| g.tabs.iter().any(|t| self.agents_tab_on_it(t)))
+                || self.agents_subs_in(wt).next().is_some()
+        }
+        #[cfg(not(feature = "terminal"))]
+        false
+    }
+
+    /// Whether tab `t`'s agent is still on something: working, waiting on you, or cut off
+    /// mid-turn (`agents::close_asks`); just started on its task, before its first report; or
+    /// you've been talking to it, and it was printing or on screen within the cleanup's quiet
+    /// spell.
+    #[cfg(feature = "terminal")]
+    fn agents_tab_on_it(&self, t: &AgentTab) -> bool {
+        let hook = t.hook.as_ref().map(|(h, _)| h);
+        let starting = t.agent
+            && t.prompted
+            && hook.is_none()
+            && t.spawned_at
+                .elapsed()
+                .is_ok_and(|age| age < crate::agents::STARTUP_WAIT);
+        let talking =
+            t.talked.is_some() && t.last_active.elapsed() < self.agents.cfg.cleanup.quiet();
+        (t.verdict.is_none() && crate::agents::close_asks(t.shown, hook)) || starting || talking
+    }
+
+    /// Worktree `wt`'s agent tabs a re-review there takes over from, by id: done
+    /// ([`Self::agents_tab_on_it`]), never talked to — one you have is yours to close — and
+    /// not the one on screen.
+    #[cfg(feature = "terminal")]
+    pub(crate) fn agents_superseded_reviews(&self, wt: &Path) -> Vec<String> {
+        let visible = self.agents_visible_tab();
+        self.agents
+            .tabs
+            .get(wt)
+            .into_iter()
+            .flat_map(|g| g.tabs.iter().enumerate())
+            .filter(|&(i, t)| {
+                t.agent
+                    && t.talked.is_none()
+                    && !self.agents_tab_on_it(t)
+                    && visible != Some((wt, i))
+            })
+            .map(|(_, t)| t.id.clone())
+            .collect()
     }
 
     /// Whether worktree `wt` has a live tab.
@@ -1875,7 +1956,8 @@ impl Kyde {
     }
 
     /// Re-review: bring the review worktree up to the PR's latest commits (`gh pr checkout`),
-    /// then start a fresh agent on what changed, and go there.
+    /// then start a fresh agent on what changed, close the finished review tabs it takes over
+    /// from ([`Self::agents_superseded_reviews`]), and go there.
     fn agents_rereview(
         &mut self,
         wt: PathBuf,
@@ -1887,6 +1969,9 @@ impl Kyde {
             self.agents.side_tab = SideTab::Code;
         }
         self.agents.note = Some(format!("Updating #{} for a re-review…", pr.number));
+        self.agents.rereviewing.insert(wt.clone());
+        #[cfg(feature = "terminal")]
+        let before = self.agents_superseded_reviews(&wt);
         cx.notify();
         cx.spawn(async move |this, cx| {
             let dir = wt.clone();
@@ -1896,6 +1981,7 @@ impl Kyde {
                 .spawn(async move { kyde_git::github::pr_checkout(&dir, n) })
                 .await;
             this.update(cx, |this, cx| {
+                this.agents.rereviewing.remove(&wt);
                 this.agents.note = res.err().map(|e| {
                     format!(
                         "Couldn't update #{n}: {} — re-reviewing what's there",
@@ -1911,12 +1997,21 @@ impl Kyde {
                 let template = this.agents.cfg.rereview_prompt().to_string();
                 let prompt = this.agents_review_prompt(&template, &pr, &base);
                 #[cfg(feature = "terminal")]
-                this.agents_new_tab_as(
-                    wt.clone(),
-                    Some(prompt),
-                    Some(format!("Re-review #{n}")),
-                    cx,
-                );
+                {
+                    // Still done with now (you may have started talking to one meanwhile).
+                    let done: Vec<String> = this
+                        .agents_superseded_reviews(&wt)
+                        .into_iter()
+                        .filter(|id| before.contains(id))
+                        .collect();
+                    this.agents_new_tab_as(
+                        wt.clone(),
+                        Some(prompt),
+                        Some(format!("Re-review #{n}")),
+                        cx,
+                    );
+                    this.agents_close_ids(&done, cx);
+                }
                 #[cfg(not(feature = "terminal"))]
                 let _ = prompt;
                 if focus {
@@ -3039,6 +3134,7 @@ impl Kyde {
             agent,
             shown: AgentState::Idle,
             prompted: seeded,
+            talked: None,
             used: seeded || session.is_some(),
             woken: false,
             spawned_at,
@@ -3553,6 +3649,7 @@ impl Kyde {
         };
         let first = !tab.prompted;
         tab.prompted = true;
+        tab.talked = Some(Instant::now());
         tab.used = true;
         // You typed this one (its hook report may come too late to say so).
         tab.woken = false;
@@ -8676,6 +8773,7 @@ impl Kyde {
                     sub,
                     RowAct::starting(match self.agents_review_state(space, pr) {
                         ReviewState::InProgress(_) => Some("In progress"),
+                        ReviewState::Open(_) => Some("Open"),
                         ReviewState::Done(_) => Some("Re-review"),
                         ReviewState::None => {
                             self.agents_action_label(space, &folder, open, "Review")
@@ -9214,6 +9312,7 @@ impl Kyde {
                     let label = match self.agents_review_state(&space, &pr) {
                         ReviewState::None => "Review",
                         ReviewState::InProgress(_) => "Review in progress →",
+                        ReviewState::Open(_) => "Open review →",
                         ReviewState::Done(_) => "Re-review",
                     };
                     let sp = space.clone();
@@ -12707,9 +12806,12 @@ pub(crate) fn outstanding_tldr(all: &[Outstanding]) -> String {
 enum ReviewState {
     /// No review worktree yet.
     None,
-    /// Its worktree has a live agent tab.
+    /// An agent in its worktree is on it (`agents_on_it`).
     InProgress(PathBuf),
-    /// Its worktree exists with no live agent — reviewed before.
+    /// Reviewed, its tab still open, and no commits since: nothing to review again.
+    Open(PathBuf),
+    /// Its worktree exists and no agent there is on anything — reviewed before, and either
+    /// its tabs are closed or there are commits since.
     Done(PathBuf),
 }
 
