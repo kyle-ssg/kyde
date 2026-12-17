@@ -8952,17 +8952,6 @@ mod gpui_smoke_tests {
         let bulk = vcx
             .debug_bounds("agents-bulk")
             .expect("the bulk PR button, on every tab");
-        // Its tooltip's text runs to a second line: the box is as tall as what it holds.
-        vcx.simulate_mouse_move(bulk.center(), None, gpui::Modifiers::none());
-        vcx.executor()
-            .advance_clock(std::time::Duration::from_secs(1));
-        vcx.run_until_parked();
-        let line = vcx.debug_bounds("tip-title").expect("the tooltip").size;
-        let text = vcx.debug_bounds("tip-text").expect("its text").size;
-        assert!(
-            text.height >= line.height * 2.0,
-            "wrapped text in a box one line tall: {text:?} against a line of {line:?}"
-        );
         vcx.simulate_click(bulk.center(), gpui::Modifiers::none());
         vcx.run_until_parked();
         handle
@@ -9041,6 +9030,36 @@ mod gpui_smoke_tests {
                 assert!(!k.agents.prs_screen, "Escape leaves the screen");
             })
             .unwrap();
+    }
+
+    /// A titled tooltip whose text runs to a second line is as tall as what it holds (a
+    /// tooltip is laid out with no width to fill, so the text has to be measured wrapped).
+    /// In a window of its own: the hover delay moves the clock, which a `Kyde` window's
+    /// pending saves would ride into the config the other tests share.
+    #[gpui::test]
+    fn titled_tip_is_as_tall_as_its_wrapped_text(cx: &mut TestAppContext) {
+        struct Host;
+        impl Render for Host {
+            fn render(&mut self, _w: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .id("host")
+                    .debug_selector(|| "host".into())
+                    .size(px(40.0))
+                    .tooltip(ui::tip_titled("Title", "several words of text ".repeat(8)))
+            }
+        }
+        let (_host, vcx) = cx.add_window_view(|_w, _cx| Host);
+        let host = vcx.debug_bounds("host").expect("the hovered element");
+        vcx.simulate_mouse_move(host.center(), None, gpui::Modifiers::none());
+        vcx.executor()
+            .advance_clock(std::time::Duration::from_secs(1));
+        vcx.run_until_parked();
+        let line = vcx.debug_bounds("tip-title").expect("the tooltip").size;
+        let text = vcx.debug_bounds("tip-text").expect("its text").size;
+        assert!(
+            text.height >= line.height * 2.0,
+            "wrapped text in a box one line tall: {text:?} against a line of {line:?}"
+        );
     }
 
     /// Watching: what's new on a PR handed over from the window with "keep watching" ticked
