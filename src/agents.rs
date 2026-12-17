@@ -1500,23 +1500,26 @@ pub(crate) fn read_git(
     Some((repo.current_branch(), g))
 }
 
-/// What a `gh` read of one project's merged pull requests found.
+/// What a `gh` read of one project's merged and open pull requests found.
 pub(crate) struct MergedFound {
     pub space: std::path::PathBuf,
     /// Head branch → the commit its pull request was merged at.
     pub heads: std::collections::HashMap<String, String>,
+    /// Head branch → its open pull request.
+    pub open: std::collections::HashMap<String, kyde_git::github::PullRequest>,
     /// The project's worktrees whose HEAD is in their branch's merged pull request.
     pub within: Vec<std::path::PathBuf>,
 }
 
-/// Read `space`'s merged pull requests, and which of `worktrees` (each with its branch) have
-/// nothing past theirs. `None` when `gh` couldn't say. Runs `gh` + git: call it off the UI
-/// thread.
+/// Read `space`'s merged and open pull requests, and which of `worktrees` (each with its
+/// branch) have nothing past their merged one. `None` when `gh` couldn't say. Runs `gh` +
+/// git: call it off the UI thread.
 pub(crate) fn read_merged(
     space: std::path::PathBuf,
     worktrees: &[(std::path::PathBuf, String)],
 ) -> Option<MergedFound> {
     let heads = kyde_git::github::merged_heads(&space).ok()?;
+    let open = kyde_git::github::open_heads(&space).ok()?;
     let within = worktrees
         .iter()
         .filter(|(wt, branch)| {
@@ -1529,6 +1532,7 @@ pub(crate) fn read_merged(
     Some(MergedFound {
         space,
         heads,
+        open,
         within,
     })
 }

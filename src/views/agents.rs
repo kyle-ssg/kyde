@@ -693,6 +693,16 @@ impl Kyde {
         heads.get(self.agents.branches.get(wt)?).map(String::as_str)
     }
 
+    /// Worktree `wt`'s branch's open pull request, as of the last
+    /// [`Self::agents_refresh_merged`].
+    pub(crate) fn agents_open_pr(&self, wt: &Path) -> Option<&kyde_git::github::PullRequest> {
+        let space = &self.agents.cfg.space_of(wt)?.path;
+        self.agents
+            .open_prs
+            .get(space)?
+            .get(self.agents.branches.get(wt)?)
+    }
+
     /// `wt` is a project's own checkout, on a branch whose pull request is merged, with
     /// nothing made since. It's never removed, so that's when its row is marked and its tabs
     /// are done with — not merely for being on a branch that merged once (a long-lived one
@@ -801,6 +811,7 @@ impl Kyde {
             .then(|| self.agents_finished_worktrees());
         let now = Instant::now();
         for f in found {
+            self.agents.open_prs.insert(f.space.clone(), f.open);
             self.agents.merged.insert(f.space, (now, f.heads));
             for wt in f.within {
                 let Some(g) = self.agents.git.get_mut(&wt) else {
@@ -6659,14 +6670,18 @@ impl Kyde {
     /// One worktree's line in the Clean Up window: what removing it costs, whether it's safe
     /// to tick by default (nothing uncommitted, nothing unpushed, no agent still on it — see
     /// [`Self::agents_wt_busy`]), and whether removing it would lose work.
-    fn agents_wt_cleanup(&self, wt: &Path) -> (String, bool, bool) {
+    pub(crate) fn agents_wt_cleanup(&self, wt: &Path) -> (String, bool, bool) {
         let plural = |n: usize| if n == 1 { "" } else { "s" };
         let merged = self.agents_pr_head(wt).is_some();
-        // A merged pull request with work it doesn't have: said first, it's easy to miss.
-        let leftover = if merged {
-            "PR merged, with leftover work — "
-        } else {
-            ""
+        let open = self
+            .agents_open_pr(wt)
+            .map(|p| format!("PR #{} open", p.number));
+        // Where its pull request stands, said first: an open one is what its work is still
+        // waiting on, and a merged one with work it doesn't have is easy to miss.
+        let pr = match (&open, merged) {
+            (Some(open), _) => format!("{open} — "),
+            (None, true) => "PR merged, with leftover work — ".into(),
+            (None, false) => String::new(),
         };
         let busy = self.agents_wt_busy(wt);
         // Removing it would take the worktree inside it along (git refuses; see
@@ -6689,24 +6704,47 @@ impl Kyde {
             None => ("Git state not read yet".into(), false, false),
             Some(g) if g.changed > 0 => (
                 format!(
-                    "{leftover}{} uncommitted change{} — lost if removed",
+                    "{pr}{} uncommitted change{} — lost if removed",
                     g.changed,
                     plural(g.changed)
                 ),
                 false,
                 true,
             ),
-            Some(_) if busy.is_some() => (busy.unwrap_or_default().into(), false, false),
+            Some(_) if busy.is_some() => {
+                let why = busy.unwrap_or_default();
+                let line = match &open {
+                    // "PR #4 open — its agent isn't finished".
+                    Some(open) => {
+                        let mut c = why.chars();
+                        let why: String = c
+                            .next()
+                            .into_iter()
+                            .flat_map(char::to_lowercase)
+                            .chain(c)
+                            .collect();
+                        format!("{open} — {why}")
+                    }
+                    None => why.into(),
+                };
+                (line, false, false)
+            }
             // Removed outside Kyde while a tab kept its row: nothing left in it to lose.
             Some(g) if g.gone => ("Its folder is gone already".into(), true, false),
             // Commits the merge didn't take (made since) aren't finished work.
             Some(g) if g.ahead > 0 => (
                 format!(
-                    "{leftover}{} commit{} not pushed — kept on the branch",
+                    "{pr}{} commit{} not pushed — kept on the branch",
                     g.ahead,
                     plural(g.ahead)
                 ),
                 false,
+                false,
+            ),
+            // Everything is pushed: removing it loses nothing, but say the PR is still open.
+            Some(_) if open.is_some() => (
+                format!("{pr}nothing uncommitted, nothing to push"),
+                true,
                 false,
             ),
             Some(_) if merged => ("PR merged — safe to close".into(), true, false),
@@ -10512,12 +10550,21 @@ impl Kyde {
             && is_default
             && state == AgentState::None
             && !self.agents_has_tabs(wt);
+        let mut cx = cx;
         let ci = (fields.ci && !empty)
             .then(|| {
-                self.agents_row_ci((SharedString::from(format!("{ns}-ci")), id), space, wt, cx)
+                let id = (SharedString::from(format!("{ns}-ci")), id);
+                self.agents_row_ci(id, space, wt, cx.as_deref_mut())
             })
             .flatten()
             .map(|d| d.debug_selector(|| format!("{ns}-ci-{}", leaf_name(wt))));
+        // Its open pull request: what its work is still waiting on.
+        let pr = (fields.git && !empty)
+            .then(|| {
+                self.agents_row_pr((SharedString::from(format!("{ns}-pr")), id), space, wt, cx)
+            })
+            .flatten()
+            .map(|d| d.debug_selector(|| format!("{ns}-pr-{}", leaf_name(wt))));
         let badges = (fields.git && !empty)
             .then(|| {
                 // A project's own checkout isn't removed: its mark is for its tabs, and only
@@ -10562,7 +10609,61 @@ impl Kyde {
             .children(status)
             .children(activity)
             .children(ci)
+            .children(pr)
             .children(badges)
+    }
+
+    /// Worktree `wt`'s open pull request on its row: the PR icon and its number, the tooltip
+    /// naming it. Given `cx`, a click opens it in the Pull Requests tab. Nothing without one.
+    fn agents_row_pr(
+        &self,
+        id: impl Into<gpui::ElementId>,
+        space: &Path,
+        wt: &Path,
+        cx: Option<&mut Context<Self>>,
+    ) -> Option<gpui::Stateful<gpui::Div>> {
+        let pr = self.agents_open_pr(wt)?;
+        let t = theme::get();
+        let (kind, color) = if pr.draft {
+            ("Draft PR", t.line_number)
+        } else {
+            ("PR", t.status_added)
+        };
+        let mut tip = format!("{kind} #{} open: {}", pr.number, pr.title);
+        if cx.is_some() {
+            tip.push_str(" — click to open it");
+        }
+        let (space, n) = (space.to_path_buf(), pr.number);
+        Some(
+            div()
+                .id(id)
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_0p5()
+                .flex_none()
+                .text_size(px(t.ui_font_size - 1.0))
+                .text_color(color)
+                .tooltip(ui::tip(tip))
+                .child(
+                    svg()
+                        .path("icons/git-pull-request.svg")
+                        .size(px(11.0))
+                        .text_color(color),
+                )
+                .child(SharedString::from(format!("#{n}")))
+                .when_some(cx, |d, cx| {
+                    d.cursor_pointer().on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _e, _w, cx| {
+                            // Not the row's own click (select / drag).
+                            cx.stop_propagation();
+                            this.agents_jump_gh(space.clone(), SideTab::Prs, cx);
+                            this.agents_select_gh(space.clone(), SideTab::Prs, n, cx);
+                        }),
+                    )
+                }),
+        )
     }
 
     /// A linked-worktree row under its space: tree connector, dot + name, its branch + git
