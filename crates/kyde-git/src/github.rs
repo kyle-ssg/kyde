@@ -615,6 +615,73 @@ pub fn pr_talk(dir: &Path, number: u64) -> Result<Vec<(String, String, String)>>
     Ok(talk.waiting())
 }
 
+/// The verdicts you posted on pull request `number` (`dir`'s repo), oldest first, each
+/// `(state, ISO 8601 time)` ([`parse_verdicts`]). One GraphQL call.
+pub fn my_verdicts(dir: &Path, number: u64) -> Result<Vec<(String, String)>> {
+    const QUERY: &str = "query($owner:String!,$repo:String!,$n:Int!){viewer{login} \
+        repository(owner:$owner,name:$repo){pullRequest(number:$n){reviews(last:50){nodes{\
+        at:submittedAt state body author{login}}}}}}";
+    const JQ: &str =
+        "{me: .data.viewer.login, reviews: .data.repository.pullRequest.reviews.nodes}";
+    let raw = gh(
+        dir,
+        &[
+            "api",
+            "graphql",
+            // `-F` (not `-f`) so gh fills `{owner}` / `{repo}` in, and `n` goes as a number.
+            "-F",
+            "owner={owner}",
+            "-F",
+            "repo={repo}",
+            "-F",
+            &format!("n={number}"),
+            "-f",
+            &format!("query={QUERY}"),
+            "--jq",
+            JQ,
+        ],
+    )?;
+    parse_verdicts(&raw)
+}
+
+/// Parse [`my_verdicts`]' read (`{me, reviews}`): your submitted reviews that give a verdict —
+/// an approval, a request for changes, or a comment with something in it. Not the empty
+/// review an inline comment makes on its own (a [`note_fixed`] note), nor a draft still
+/// pending, nor anyone else's.
+///
+/// ```
+/// let read = r#"{"me":"kim","reviews":[
+///   {"state":"APPROVED","at":"2026-12-17T10:00:00Z","body":"","author":{"login":"sam"}},
+///   {"state":"COMMENTED","at":"2026-12-17T11:00:00Z","body":"","author":{"login":"kim"}},
+///   {"state":"PENDING","at":null,"body":"draft","author":{"login":"kim"}},
+///   {"state":"COMMENTED","at":"2026-12-17T12:00:00Z","body":"One gap.","author":{"login":"kim"}}]}"#;
+/// let v = kyde_git::github::parse_verdicts(read).unwrap();
+/// assert_eq!(v, vec![("COMMENTED".to_string(), "2026-12-17T12:00:00Z".to_string())]);
+/// ```
+pub fn parse_verdicts(text: &str) -> Result<Vec<(String, String)>> {
+    #[derive(Deserialize)]
+    struct Read {
+        #[serde(default)]
+        me: String,
+        #[serde(default)]
+        reviews: Vec<RawSaid>,
+    }
+    let read: Read = serde_json::from_str(text).map_err(|source| GitError::Json {
+        what: "gh api graphql pullRequest reviews".into(),
+        source,
+    })?;
+    Ok(read
+        .reviews
+        .into_iter()
+        .filter(|r| r.author.as_ref().is_some_and(|a| a.login == read.me))
+        .filter(|r| {
+            matches!(r.state.as_str(), "APPROVED" | "CHANGES_REQUESTED")
+                || (r.state == "COMMENTED" && !r.body.trim().is_empty())
+        })
+        .filter_map(|r| Some((r.state, r.at?)))
+        .collect())
+}
+
 /// Note a small fix you pushed to pull request `number` (`dir`'s repo): a review comment
 /// saying `body` on `line` of `path` at the branch's latest commit, resolved at once — the
 /// author sees what changed, and nothing waits on them. Run it after pushing. Runs `gh`.
