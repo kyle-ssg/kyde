@@ -45,6 +45,20 @@ See [RELEASING.md](RELEASING.md) for how releases are cut.
 * use the system command shell when opening the embedded terminal on Windows
 * **linux:** the AppImage starts on glibc 2.35 and newer (Ubuntu 22.04, Debian 12, Linux Mint 21), not only on 2.39+
 
+## [2.32.0](https://github.com/kyle-ssg/kyde/compare/kyde-v2.31.0...kyde-v2.32.0) (2026-12-17)
+
+
+### Features
+
+* **agents:** a project left unticked on Something new stays unticked ([#323](https://github.com/kyle-ssg/kyde/issues/323)) ([40eb9a4](https://github.com/kyle-ssg/kyde/commit/40eb9a4d2448c9aba5b03109cc0d8ce8cc2cce1a))
+* **agents:** a review GitHub won't take retries, and says so if it never posts ([#325](https://github.com/kyle-ssg/kyde/issues/325)) ([b03ace3](https://github.com/kyle-ssg/kyde/commit/b03ace311e58220fa59acc222b82074b4e7a90a8))
+* **agents:** name the open PR a worktree is waiting on ([#326](https://github.com/kyle-ssg/kyde/issues/326)) ([403fdfc](https://github.com/kyle-ssg/kyde/commit/403fdfcfbfb778cc4985d5cf0eb6246ab42fc9cd))
+
+
+### Bug Fixes
+
+* **agents:** a watched PR's new commits get re-reviewed once its review is done ([#327](https://github.com/kyle-ssg/kyde/issues/327)) ([08d6f19](https://github.com/kyle-ssg/kyde/commit/08d6f196e18db6ed51bf7aff4a6f0fed463bceef))
+
 ## [2.31.0](https://github.com/kyle-ssg/kyde/compare/kyde-v2.30.0...kyde-v2.31.0) (2026-12-15)
 
 
