@@ -273,6 +273,52 @@ pub struct Handover {
     pub what: HandoverKind,
     /// When (Unix seconds).
     pub at: i64,
+    /// What a review's agent left on GitHub, read once its turn ended (`None`: not yet
+    /// read, or not a review).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<ReviewOutcome>,
+}
+
+/// What a [`Handover`]'s review left on GitHub when its agent finished.
+#[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewOutcome {
+    /// It approved the pull request.
+    Approved,
+    /// It left a review comment.
+    Commented,
+    /// It asked for changes.
+    ChangesRequested,
+    /// It posted no verdict: it wasn't sure, or GitHub didn't take it. Waiting on you.
+    NotPosted,
+}
+
+impl ReviewOutcome {
+    /// What a review handed over at `since` (Unix seconds) left: the newest of `verdicts`
+    /// (your reviews, `(state, ISO 8601 time)`, oldest first) posted since then. An earlier
+    /// one, from the review before a re-review, says nothing of this one.
+    ///
+    /// ```
+    /// use kyde_config::agents::ReviewOutcome;
+    /// let since = kyde_config::time::iso_secs("2026-12-17T15:54:00Z").unwrap();
+    /// let old = ("APPROVED".to_string(), "2026-12-16T09:00:00Z".to_string());
+    /// assert_eq!(ReviewOutcome::of(&[old.clone()], since), ReviewOutcome::NotPosted);
+    /// let new = ("COMMENTED".to_string(), "2026-12-17T16:14:05Z".to_string());
+    /// assert_eq!(ReviewOutcome::of(&[old, new], since), ReviewOutcome::Commented);
+    /// ```
+    #[must_use]
+    pub fn of(verdicts: &[(String, String)], since: i64) -> Self {
+        let newest = verdicts
+            .iter()
+            .rev()
+            .find(|(_, at)| crate::time::iso_secs(at).is_some_and(|at| at >= since));
+        match newest.map(|(state, _)| state.as_str()) {
+            None => Self::NotPosted,
+            Some("APPROVED") => Self::Approved,
+            Some("CHANGES_REQUESTED") => Self::ChangesRequested,
+            Some(_) => Self::Commented,
+        }
+    }
 }
 
 /// What a [`Handover`] gave its agent.
@@ -402,8 +448,12 @@ you changed with `\"$KYDE_BIN\" pr fixed {number} <file>:<line> \"<what you chan
 (it leaves a review comment there and resolves it). Leave anything bigger to its author, in one \
 review comment: `gh pr review {number} --comment` with each issue (file:line, and why) in its \
 body. If nothing bigger is left and you're confident it's good to merge, approve it instead: \
-`gh pr review {number} --approve`, any nits in its body. Then tell me in one line what you did. \
-If you're not sure, do none of this: tell me what's holding you back, or ask me as above.";
+`gh pr review {number} --approve`, any nits in its body. If GitHub fails to take any of this \
+with a server error (HTTP 5xx, or GraphQL's \"Something went wrong\"), not a refusal, that \
+usually passes in minutes: retry it in the background, waiting longer each time (about 1, 2, 4 \
+and 8 minutes), and only hand it to me if it still fails after that. Then tell me in one line \
+what you did. If you're not sure, do none of this: tell me what's holding you back, or ask me \
+as above.";
 
 /// The standard prompt for reviewing a pull request again.
 pub const REREVIEW_PROMPT: &str = concat!(

@@ -4935,28 +4935,38 @@ fn apply_shot(view: &mut Kyde, name: &str, window: &mut Window, cx: &mut Context
                             let key = kyde_config::agents::pr_key(space, n);
                             view.agents.cfg.pr_acted.entry(key).or_default().follow = true;
                         }
-                        // What watching did there: GitHub checked, two PRs handed over.
+                        // What watching did there: GitHub checked, two PRs handed over — the
+                        // first review posted, the re-review's agent done with nothing posted.
                         if let Some(watched) = spaces.get(1) {
-                            use kyde_config::agents::{Handover, HandoverKind};
+                            use kyde_config::agents::{Handover, HandoverKind, ReviewOutcome};
                             view.agents
                                 .pr_read
                                 .insert(watched.clone(), (std::time::Instant::now(), None));
                             let now = crate::agents::now_secs();
-                            for (number, title, branch, what, mins) in [
+                            for (number, title, branch, what, mins, outcome) in [
                                 (
                                     88,
                                     "Pricing page: annual toggle",
                                     "annual",
                                     HandoverKind::Review,
                                     95,
+                                    Some(ReviewOutcome::Commented),
                                 ),
-                                (84, "Blog: RSS feed", "rss", HandoverKind::Comments(1), 41),
+                                (
+                                    84,
+                                    "Blog: RSS feed",
+                                    "rss",
+                                    HandoverKind::Comments(1),
+                                    41,
+                                    None,
+                                ),
                                 (
                                     88,
                                     "Pricing page: annual toggle",
                                     "annual",
                                     HandoverKind::Rereview,
                                     6,
+                                    Some(ReviewOutcome::NotPosted),
                                 ),
                             ] {
                                 view.agents.cfg.note_handover(Handover {
@@ -4966,6 +4976,7 @@ fn apply_shot(view: &mut Kyde, name: &str, window: &mut Window, cx: &mut Context
                                     branch: branch.into(),
                                     what,
                                     at: now - mins * 60,
+                                    outcome,
                                 });
                             }
                         }

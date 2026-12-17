@@ -8,6 +8,8 @@
 use crate::agents::AgentState;
 use crate::*;
 use kyde_config::agents::CleanupMode;
+#[cfg(feature = "terminal")]
+use kyde_config::agents::ReviewOutcome;
 use kyde_config::agents::Space;
 use std::path::Path;
 use std::time::Duration;
@@ -3927,6 +3929,8 @@ impl Kyde {
         let (mut subs_changed, mut stopped, mut live) = (false, Vec::new(), Vec::new());
         let mut model_changed = false;
         let mut remote = Vec::new();
+        // Worktrees whose agents just finished a turn: a review's may have posted its verdict.
+        let mut finished: Vec<PathBuf> = Vec::new();
         // Worktrees with review feedback waiting, whose agents just reported: each may be free
         // for it now. (Only these — a busy check for every queue each tick would spawn `pgrep`s.)
         let mut waiting: Vec<PathBuf> = found
@@ -4018,6 +4022,11 @@ impl Kyde {
             let was = t.hook.as_ref().map(|(h, _)| h);
             if matches!(was, Some(Hook::Working | Hook::Blocked(_))) && r.hook == Hook::Done {
                 t.unseen |= !on_screen;
+                // Its turn is over, with nothing of its own left running to pick it up again.
+                let background = r.background.as_ref().is_some_and(|b| !b.is_empty());
+                if !background && t.subs.is_empty() {
+                    finished.push(wt.clone());
+                }
             }
             if !(on_screen && active) {
                 // Needs-input outranks done in a burst.
@@ -4052,6 +4061,10 @@ impl Kyde {
         }
         for (wt, id) in remote {
             self.agents_remote_control(&wt, &id, cx);
+        }
+        finished.dedup();
+        for wt in finished {
+            self.agents_read_review_outcome(&wt, cx);
         }
         if let Some(s) = sound {
             self.agents_alert(s);
@@ -4786,6 +4799,7 @@ impl Kyde {
                     branch: a.pr.head.clone(),
                     what,
                     at,
+                    outcome: None,
                 });
         }
         self.agents_save(cx);
@@ -5170,6 +5184,18 @@ impl Kyde {
         self.agents.prs_screen = true;
         self.agents_prs_relist();
         self.agents.focus_pending = true;
+        // A review that posted nothing may have since: retried from its tab, or by you.
+        let unposted: Vec<_> = self
+            .agents
+            .cfg
+            .handovers
+            .iter()
+            .filter(|h| h.outcome == Some(ReviewOutcome::NotPosted))
+            .map(|h| (h.space.clone(), h.number, h.at))
+            .collect();
+        for (space, number, at) in unposted {
+            self.agents_read_outcome(space, number, at, cx);
+        }
         cx.notify();
     }
 
@@ -5894,6 +5920,19 @@ impl Kyde {
                     .rounded_md()
                     .text_size(px(fs - 1.0))
                     .child(div().flex_1().min_w_0().truncate().child(what))
+                    .when_some(h.outcome, |d, o| {
+                        d.child(
+                            div()
+                                .debug_selector(|| "watch-outcome".into())
+                                .flex_none()
+                                .text_color(if o == ReviewOutcome::NotPosted {
+                                    t.status_conflict
+                                } else {
+                                    t.line_number
+                                })
+                                .child(outcome_text(o)),
+                        )
+                    })
                     .child(
                         div()
                             .flex_none()
@@ -5901,9 +5940,14 @@ impl Kyde {
                             .child(crate::agents::ago_text(now - h.at)),
                     )
                     .when_some(wt, |d, wt| {
+                        let tip = if h.outcome == Some(ReviewOutcome::NotPosted) {
+                            "Its agent finished without posting to GitHub. Open its worktree"
+                        } else {
+                            "Open its worktree"
+                        };
                         d.cursor_pointer()
                             .hover(|d| d.bg(t.bg_mid))
-                            .tooltip(ui::tip("Open its worktree"))
+                            .tooltip(ui::tip(tip))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _e, _w, cx| {
@@ -5916,6 +5960,75 @@ impl Kyde {
             );
         }
         out
+    }
+
+    /// An agent in worktree `wt` finished a turn: if it's a review watching handed over (the
+    /// project's newest review or re-review there, by branch or `pr-<n>` folder), read what
+    /// it left on GitHub ([`Self::agents_read_outcome`]).
+    #[cfg(feature = "terminal")]
+    fn agents_read_review_outcome(&mut self, wt: &Path, cx: &mut Context<Self>) {
+        use kyde_config::agents::HandoverKind;
+        let Some(space) = self.agents.cfg.space_of(wt).map(|s| s.path.clone()) else {
+            return;
+        };
+        let branch = self.agents.branches.get(wt).map_or("", String::as_str);
+        let folder = wt.file_name().map(std::ffi::OsStr::to_string_lossy);
+        let folder = folder.as_deref().unwrap_or("");
+        let Some(h) = self.agents.cfg.handovers.iter().rev().find(|h| {
+            h.space == space
+                && matches!(h.what, HandoverKind::Review | HandoverKind::Rereview)
+                && ((!branch.is_empty() && h.branch == branch)
+                    || folder == format!("pr-{}", h.number))
+        }) else {
+            return;
+        };
+        let (number, at) = (h.number, h.at);
+        self.agents_read_outcome(space, number, at, cx);
+    }
+
+    /// Read from GitHub, off the UI thread, what the review of PR `number` handed over at `at`
+    /// left there ([`ReviewOutcome`]), and keep it on its hand-over: the Something new screen
+    /// says so, and flags one that posted nothing as waiting on you. A failed read leaves it
+    /// as it was — the next finished turn, or the screen opening, reads it again.
+    #[cfg(feature = "terminal")]
+    fn agents_read_outcome(
+        &mut self,
+        space: PathBuf,
+        number: u64,
+        at: i64,
+        cx: &mut Context<Self>,
+    ) {
+        // No `gh` from a test run.
+        if cfg!(test) {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let dir = space.clone();
+            let read = cx
+                .background_executor()
+                .spawn(async move { kyde_git::github::my_verdicts(&dir, number) })
+                .await;
+            let Ok(verdicts) = read else { return };
+            let outcome = ReviewOutcome::of(&verdicts, at);
+            this.update(cx, |this, cx| {
+                let Some(h) = this
+                    .agents
+                    .cfg
+                    .handovers
+                    .iter_mut()
+                    .find(|h| h.space == space && h.number == number && h.at == at)
+                else {
+                    return;
+                };
+                if h.outcome != Some(outcome) {
+                    h.outcome = Some(outcome);
+                    this.agents_save(cx);
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// What the Something new screen says of watched project `space`'s reads of GitHub, and
@@ -12433,6 +12546,17 @@ fn handover_line(h: &kyde_config::agents::Handover) -> String {
             "Handed {k} unresolved thread{} on {pr} to its agent",
             if k == 1 { "" } else { "s" }
         ),
+    }
+}
+
+/// What a review hand-over left on GitHub, in a word or two.
+#[cfg(feature = "terminal")]
+fn outcome_text(o: ReviewOutcome) -> &'static str {
+    match o {
+        ReviewOutcome::Approved => "Approved",
+        ReviewOutcome::Commented => "Review posted",
+        ReviewOutcome::ChangesRequested => "Changes requested",
+        ReviewOutcome::NotPosted => "Nothing posted — needs you",
     }
 }
 
