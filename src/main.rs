@@ -1622,6 +1622,9 @@ struct AgentsView {
     /// The Clean Up window's ticked stopped background agents, by id.
     #[cfg(feature = "terminal")]
     cleanup_subs: std::collections::HashSet<String>,
+    /// The Clean Up window's approved pull requests.
+    #[cfg(feature = "terminal")]
+    approved: ApprovedList,
     /// The Pull Requests screen is up, in place of the main pane (its Done goes back).
     #[cfg(feature = "terminal")]
     prs_screen: bool,
@@ -1924,6 +1927,44 @@ struct BulkTargets {
     review: Vec<PrJob>,
     /// Your own, with review comments newer than the ones last actioned.
     comments: Vec<PrJob>,
+}
+
+/// The Clean Up window's approved pull requests of yours, and merging them
+/// (`views/agents/approved.rs`).
+#[cfg(feature = "terminal")]
+#[derive(Default)]
+struct ApprovedList {
+    rows: Vec<ApprovedRow>,
+    /// GitHub is being asked for them.
+    checking: bool,
+    /// Projects GitHub couldn't be asked about, and why.
+    failed: Vec<(PathBuf, String)>,
+}
+
+/// One approved pull request in the Clean Up window, with its project.
+#[cfg(feature = "terminal")]
+struct ApprovedRow {
+    space: PathBuf,
+    pr: kyde_git::github::ApprovedPr,
+    /// Ticked or unticked by you; `None` follows whether anything's in the way, which the
+    /// worktrees' git state, read after the list lands, can still change.
+    ticked: Option<bool>,
+    merge: MergeStep,
+}
+
+/// Where merging an [`ApprovedRow`] stands.
+#[cfg(feature = "terminal")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MergeStep {
+    /// Not asked for yet.
+    Offered,
+    /// Asked for, after the ones before it in its project.
+    Queued,
+    /// GitHub is merging it.
+    Merging,
+    Merged,
+    /// GitHub wouldn't: its reason.
+    Refused(String),
 }
 
 /// Review feedback on a PR waiting for the agent in its worktree, and where handing it over
@@ -2274,6 +2315,8 @@ impl AgentsView {
             cleanup_tabs: std::collections::HashSet::new(),
             #[cfg(feature = "terminal")]
             cleanup_subs: std::collections::HashSet::new(),
+            #[cfg(feature = "terminal")]
+            approved: ApprovedList::default(),
             #[cfg(feature = "terminal")]
             prs_screen: false,
             #[cfg(feature = "terminal")]
@@ -4268,6 +4311,27 @@ fn set_window_icons() {
     }
 }
 
+/// Your approved pull request `number`, ready to squash into main (tests, screenshots).
+#[cfg(feature = "terminal")]
+fn approved_pr(number: u64, title: &str) -> kyde_git::github::ApprovedPr {
+    kyde_git::github::ApprovedPr {
+        pr: kyde_git::github::PullRequest {
+            number,
+            title: title.into(),
+            url: format!("https://github.com/o/r/pull/{number}"),
+            author: "you".into(),
+            head: format!("branch-{number}"),
+            draft: false,
+        },
+        head_oid: format!("o{number}"),
+        base: "main".into(),
+        into_default: true,
+        checks: "SUCCESS".into(),
+        method: kyde_git::github::MergeMethod::Squash,
+        block: None,
+    }
+}
+
 /// Drive `Kyde` into one named screenshot state. Called only when `KYDE_SHOT` is set
 /// (see the call site in `main`). Each arm assumes the open project is this repo and sets
 /// the exact plugin install set it needs so highlighting / the install banner are
@@ -4659,11 +4723,12 @@ fn apply_shot(view: &mut Kyde, name: &str, window: &mut Window, cx: &mut Context
         // same projects, the first watched, its `…` menu open. `agents-watching` (manual,
         // validation): the Pull Requests screen with the second project watched — GitHub just
         // checked, three hand-overs under it — and three PRs handed over to be watched. `agents-own-use` (manual, validation): the window of Kyde's
-        // own Claude calls open, from the record in KYDE_AGENTS_DIR.
+        // own Claude calls open, from the record in KYDE_AGENTS_DIR. `agents-cleanup` (manual,
+        // validation): the Clean Up window, with made-up approved pull requests to merge.
         #[cfg(feature = "terminal")]
         "agents" | "agents-background" | "agents-code" | "agents-groups" | "agents-add"
         | "agents-model" | "agents-actions" | "agents-bulk" | "agents-watch-menu"
-        | "agents-watching" | "agents-own-use" => {
+        | "agents-watching" | "agents-own-use" | "agents-cleanup" => {
             // Real paths, as git lists them (a symlinked fixture dir would show twice).
             let real = |p: PathBuf| p.canonicalize().unwrap_or(p);
             let root = std::env::var("KYDE_SHOT_REPO")
@@ -4830,6 +4895,31 @@ fn apply_shot(view: &mut Kyde, name: &str, window: &mut Window, cx: &mut Context
             }
             if name == "agents-own-use" {
                 view.agents_open_own_use(cx);
+            }
+            if name == "agents-cleanup" {
+                // Taken for being read already, so nothing asks GitHub over the made-up ones.
+                view.agents.approved.checking = true;
+                view.agents_cleanup_now(cx);
+                let pr = approved_pr;
+                let found = vec![
+                    pr(301, "Find: whole-word toggle"),
+                    pr(304, "Resume a worktree's sessions on open"),
+                    kyde_git::github::ApprovedPr {
+                        checks: "FAILURE".into(),
+                        ..pr(309, "Retry a dropped review")
+                    },
+                    kyde_git::github::ApprovedPr {
+                        block: Some("This branch has conflicts that must be resolved"),
+                        ..pr(312, "Fold the bulk window by project")
+                    },
+                    pr(315, "Name the open PR a worktree waits on"),
+                ];
+                let space = view.agents.cfg.spaces[0].path.clone();
+                view.agents_set_approved(vec![(space, Ok(found))], cx);
+                if let Some(r) = view.agents.approved.rows.last_mut() {
+                    r.ticked = Some(false);
+                    r.merge = MergeStep::Refused("Head branch was modified".into());
+                }
             }
             if matches!(
                 name,
@@ -10278,6 +10368,62 @@ mod gpui_smoke_tests {
                 k.agents_clean_up_checked(cx);
                 let left = k.agents.tabs.get(&dir).map_or(0, |g| g.tabs.len());
                 assert_eq!(left, 0, "confirmed: both closed");
+            })
+            .unwrap();
+    }
+
+    /// The Clean Up window's approved pull requests: the ones with something to look at first
+    /// come unticked, only Merge merges (never the window's own button), and one GitHub
+    /// refuses says why.
+    #[cfg(feature = "terminal")]
+    #[gpui::test]
+    fn agents_cleanup_merges_only_the_ticked_approved_prs(cx: &mut TestAppContext) {
+        let (handle, dir) = boot(cx);
+        handle
+            .update(cx, |k, _w, cx| {
+                k.agents.cfg.command = "true".into(); // never launch a real agent in tests
+                k.switch_mode(Mode::Agents, cx);
+                k.agents_add_space(dir.clone(), cx);
+                let failing = kyde_git::github::ApprovedPr {
+                    checks: "FAILURE".into(),
+                    ..approved_pr(3, "Red")
+                };
+                let stacked = kyde_git::github::ApprovedPr {
+                    into_default: false,
+                    ..approved_pr(4, "Stacked")
+                };
+                let found = vec![
+                    approved_pr(1, "One"),
+                    approved_pr(2, "Two"),
+                    failing,
+                    stacked,
+                    approved_pr(5, "Unpushed"),
+                ];
+                k.agents_set_approved(vec![(dir.clone(), Ok(found))], cx);
+                // The git state is read after the list lands: #5's branch has more to push.
+                k.agents.branches.insert(dir.clone(), "branch-5".into());
+                let ahead = agents::WtGit {
+                    ahead: 1,
+                    ..Default::default()
+                };
+                k.agents.git.insert(dir.clone(), ahead);
+                let in_step = |k: &Kyde, step: MergeStep| {
+                    let rows = k.agents.approved.rows.iter();
+                    rows.filter(|r| r.merge == step)
+                        .map(|r| r.pr.pr.number)
+                        .collect::<Vec<_>>()
+                };
+                k.agents_clean_up_checked(cx);
+                assert_eq!(in_step(k, MergeStep::Offered), [1, 2, 3, 4, 5]);
+
+                k.agents_merge_approved(cx);
+                assert_eq!(in_step(k, MergeStep::Queued), [1, 2]);
+                k.agents_merge_step(&dir, 1, MergeStep::Merged, cx);
+                k.agents_merge_step(&dir, 2, MergeStep::Refused("conflicts".into()), cx);
+                assert_eq!(
+                    k.agents.note.as_deref(),
+                    Some("Merged 1 pull request · Couldn't merge #2: conflicts")
+                );
             })
             .unwrap();
     }
