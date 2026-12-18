@@ -16,6 +16,8 @@ use std::time::Duration;
 use std::time::Instant;
 
 #[cfg(feature = "terminal")]
+mod approved;
+#[cfg(feature = "terminal")]
 mod asked;
 mod ci;
 #[cfg(feature = "terminal")]
@@ -741,8 +743,7 @@ impl Kyde {
         if cfg!(test) {
             return;
         }
-        let now = Instant::now();
-        let due: Vec<(PathBuf, Vec<(PathBuf, String)>)> = self
+        let due: std::collections::HashSet<PathBuf> = self
             .agents
             .cfg
             .spaces
@@ -754,6 +755,24 @@ impl Kyde {
                     .get(&s.path)
                     .is_none_or(|(at, _)| at.elapsed() >= self.agents_merged_every(s))
             })
+            .map(|s| s.path.clone())
+            .collect();
+        self.agents_read_merged(&due, cx);
+    }
+
+    /// [`Self::agents_refresh_merged`] for `spaces` now, however fresh what's known of them.
+    fn agents_read_merged(
+        &mut self,
+        spaces: &std::collections::HashSet<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        let now = Instant::now();
+        let due: Vec<(PathBuf, Vec<(PathBuf, String)>)> = self
+            .agents
+            .cfg
+            .spaces
+            .iter()
+            .filter(|s| spaces.contains(&s.path))
             .map(|s| {
                 let rows = s
                     .rows()
@@ -6924,8 +6943,9 @@ impl Kyde {
         self.agents_remove_in_background(list, cx);
     }
 
-    /// Body of the Clean Up window: the tabs the cleanup found finished (the main checkout's
-    /// too), then every linked worktree, grouped by project, with what removing it costs.
+    /// Body of the Clean Up window: your approved pull requests, to merge; the tabs the
+    /// cleanup found finished (the main checkout's too); then every linked worktree, grouped
+    /// by project, with what removing it costs.
     /// Finished ones (nothing uncommitted, nothing unpushed) come ticked.
     pub(crate) fn render_cleanup_body(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let t = theme::get();
@@ -7097,6 +7117,7 @@ impl Kyde {
                 );
             }
         }
+        let approved = self.render_approved(cx);
         let n = self.agents.cleanup_checked.len();
         let lossy = self
             .agents
@@ -7106,7 +7127,13 @@ impl Kyde {
             .count();
         let closing =
             self.agents_cleanup_tabs_to_close().len() + self.agents_cleanup_subs_to_close().len();
-        let cancel = btn_secondary("cleanup-cancel", "Cancel").on_mouse_down(
+        // A merge asked for goes on without the window.
+        let cancel = if self.agents_merging() {
+            "Close"
+        } else {
+            "Cancel"
+        };
+        let cancel = btn_secondary("cleanup-cancel", cancel).on_mouse_down(
             MouseButton::Left,
             cx.listener(|this, _e, _w, cx| {
                 this.agents.cleanup_checked.clear();
@@ -7167,9 +7194,12 @@ impl Kyde {
                     .flex()
                     .flex_col()
                     .gap_0p5()
+                    .children(approved)
                     .when(rows.is_empty(), |d| {
                         d.child(
                             div()
+                                .pt_2()
+                                .px_2()
                                 .text_color(t.line_number)
                                 .child("Nothing to clean up."),
                         )
@@ -8002,7 +8032,9 @@ impl Kyde {
                 icon(
                     "agents-cleanup",
                     "icons/eraser.svg",
-                    "Clean up — close finished tabs, remove finished worktrees".into(),
+                    "Clean up — merge approved pull requests, close finished tabs, remove finished \
+                     worktrees"
+                        .into(),
                 )
                 .on_mouse_down(
                     MouseButton::Left,
@@ -12427,9 +12459,9 @@ impl Kyde {
     #[cfg(not(feature = "terminal"))]
     pub(crate) fn agents_close_confirmed(&mut self, _cx: &mut Context<Self>) {}
 
-    /// The eraser button: the Clean Up window — close finished tabs, remove finished
-    /// worktrees.
-    fn agents_cleanup_now(&mut self, cx: &mut Context<Self>) {
+    /// The eraser button: the Clean Up window — merge approved pull requests, close finished
+    /// tabs, remove finished worktrees.
+    pub(crate) fn agents_cleanup_now(&mut self, cx: &mut Context<Self>) {
         #[cfg(feature = "terminal")]
         {
             // Tick every finished worktree and every tab already found finished; re-read git
@@ -12462,6 +12494,7 @@ impl Kyde {
                 })
                 .collect();
             self.open_modal_window(ModalKind::Cleanup, "Clean Up", 600.0, 540.0, cx);
+            self.agents_read_approved(cx);
             self.agents_refresh_branches(cx);
             self.agents_sweep(true, cx);
         }

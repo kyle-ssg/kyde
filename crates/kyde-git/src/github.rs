@@ -983,15 +983,21 @@ impl PrDetail {
     /// ```
     #[must_use]
     pub fn merge_block(&self) -> Option<&'static str> {
-        if self.draft || self.merge_state == "DRAFT" {
-            Some("This pull request is still a draft")
-        } else if self.mergeable == "CONFLICTING" || self.merge_state == "DIRTY" {
-            Some("This branch has conflicts that must be resolved")
-        } else if self.merge_state == "BLOCKED" {
-            Some("Merging is blocked by the base branch's rules")
-        } else {
-            None
-        }
+        merge_block(self.draft, &self.mergeable, &self.merge_state)
+    }
+}
+
+/// Why GitHub won't merge a pull request with this `mergeable` and `mergeStateStatus`
+/// ([`PrDetail::merge_block`]).
+fn merge_block(draft: bool, mergeable: &str, merge_state: &str) -> Option<&'static str> {
+    if draft || merge_state == "DRAFT" {
+        Some("This pull request is still a draft")
+    } else if mergeable == "CONFLICTING" || merge_state == "DIRTY" {
+        Some("This branch has conflicts that must be resolved")
+    } else if merge_state == "BLOCKED" {
+        Some("Merging is blocked by the base branch's rules")
+    } else {
+        None
     }
 }
 
@@ -1516,30 +1522,228 @@ pub fn parse_repo_merge(json: &str) -> Result<RepoMerge> {
         what: "gh repo view".into(),
         source,
     })?;
-    let methods: Vec<MergeMethod> = [
-        (r.merge_commit_allowed, MergeMethod::Merge),
-        (r.squash_merge_allowed, MergeMethod::Squash),
-        (r.rebase_merge_allowed, MergeMethod::Rebase),
-    ]
-    .into_iter()
-    .filter_map(|(on, m)| on.then_some(m))
-    .collect();
-    let default = match r.viewer_default_merge_method.as_str() {
-        "MERGE" => Some(MergeMethod::Merge),
-        "SQUASH" => Some(MergeMethod::Squash),
-        "REBASE" => Some(MergeMethod::Rebase),
-        _ => None,
+    Ok(r.settings())
+}
+
+impl RawRepoMerge {
+    fn settings(&self) -> RepoMerge {
+        let methods: Vec<MergeMethod> = [
+            (self.merge_commit_allowed, MergeMethod::Merge),
+            (self.squash_merge_allowed, MergeMethod::Squash),
+            (self.rebase_merge_allowed, MergeMethod::Rebase),
+        ]
+        .into_iter()
+        .filter_map(|(on, m)| on.then_some(m))
+        .collect();
+        let default = match self.viewer_default_merge_method.as_str() {
+            "MERGE" => Some(MergeMethod::Merge),
+            "SQUASH" => Some(MergeMethod::Squash),
+            "REBASE" => Some(MergeMethod::Rebase),
+            _ => None,
+        }
+        .filter(|m| methods.contains(m));
+        RepoMerge {
+            methods,
+            default,
+            can_merge: matches!(
+                self.viewer_permission.as_str(),
+                "ADMIN" | "MAINTAIN" | "WRITE"
+            ),
+        }
     }
-    .filter(|m| methods.contains(m));
-    Ok(RepoMerge {
-        methods,
-        default,
-        can_merge: matches!(r.viewer_permission.as_str(), "ADMIN" | "MAINTAIN" | "WRITE"),
-    })
+}
+
+/// One of your own open pull requests that's approved, and how it would merge.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovedPr {
+    /// The pull request itself.
+    pub pr: PullRequest,
+    /// Its head commit (a merge is pinned to it).
+    pub head_oid: String,
+    /// The branch it goes into.
+    pub base: String,
+    /// `base` is the repo's default branch — it isn't stacked on another pull request.
+    pub into_default: bool,
+    /// Its CI as a whole: `SUCCESS` / `PENDING` / `FAILURE` / …, empty when it has none.
+    pub checks: String,
+    /// What it merges by: the method GitHub picks for you, else the first the repo allows.
+    pub method: MergeMethod,
+    /// Why GitHub won't merge it as it stands.
+    pub block: Option<&'static str>,
+}
+
+#[derive(Deserialize)]
+struct Nodes<T> {
+    nodes: Vec<T>,
+}
+#[derive(Deserialize)]
+struct RawState {
+    state: String,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawHeadCommit {
+    status_check_rollup: Option<RawState>,
+}
+#[derive(Deserialize)]
+struct RawHeadNode {
+    commit: RawHeadCommit,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawApproved {
+    number: u64,
+    title: String,
+    url: String,
+    /// The search can still list one that was merged a moment ago.
+    state: String,
+    author: Option<RawAuthor>,
+    is_draft: bool,
+    head_ref_name: String,
+    head_ref_oid: String,
+    base_ref_name: String,
+    mergeable: String,
+    merge_state_status: String,
+    review_decision: Option<String>,
+    latest_opinionated_reviews: Nodes<RawState>,
+    commits: Nodes<RawHeadNode>,
+}
+
+impl RawApproved {
+    /// GitHub's decision — which it only makes where a rule asks for reviews. Without one:
+    /// someone with write access approved it, and none of them wants changes.
+    fn approved(&self) -> bool {
+        let reviews = &self.latest_opinionated_reviews.nodes;
+        match self.review_decision.as_deref() {
+            Some(decision) if !decision.is_empty() => decision == "APPROVED",
+            _ => {
+                reviews.iter().any(|r| r.state == "APPROVED")
+                    && reviews.iter().all(|r| r.state != "CHANGES_REQUESTED")
+            }
+        }
+    }
+}
+
+/// Your open pull requests in `dir`'s GitHub repo that are approved (up to 50), oldest first
+/// — the order to merge them in. Empty when `dir` has no GitHub remote. One GraphQL call.
+pub fn approved_prs(dir: &Path) -> Result<Vec<ApprovedPr>> {
+    const QUERY: &str = "query($q:String!,$owner:String!,$name:String!){\
+        repository(owner:$owner,name:$name){mergeCommitAllowed squashMergeAllowed \
+        rebaseMergeAllowed viewerDefaultMergeMethod viewerPermission defaultBranchRef{name}} \
+        search(query:$q,type:ISSUE,first:50){nodes{... on PullRequest{number title url state \
+        isDraft author{login} headRefName headRefOid baseRefName mergeable mergeStateStatus \
+        reviewDecision latestOpinionatedReviews(first:20,writersOnly:true){nodes{state}} \
+        commits(last:1){nodes{commit{statusCheckRollup{state}}}}}}}}";
+    // By the name GitHub has for the repo now, as in `pr_activity_once`.
+    let named = repo_name(dir);
+    let (owner, name) = named
+        .as_deref()
+        .and_then(|n| n.split_once('/'))
+        .unwrap_or(("{owner}", "{repo}"));
+    let flag = if named.is_some() { "-f" } else { "-F" };
+    let raw = gh(
+        dir,
+        &[
+            "api",
+            "graphql",
+            flag,
+            &format!("q=repo:{owner}/{name} is:pr is:open author:@me review:approved"),
+            flag,
+            &format!("owner={owner}"),
+            flag,
+            &format!("name={name}"),
+            "-f",
+            &format!("query={QUERY}"),
+        ],
+    );
+    match raw {
+        Ok(raw) => parse_approved(&raw),
+        // No remote, or one elsewhere: nothing of yours to merge there.
+        Err(GitError::Command { stderr, .. })
+            if stderr.contains("no git remotes") || stderr.contains("known GitHub host") =>
+        {
+            Ok(Vec::new())
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Parse [`approved_prs`]' GraphQL answer.
+fn parse_approved(json: &str) -> Result<Vec<ApprovedPr>> {
+    #[derive(Deserialize)]
+    struct Branch {
+        name: String,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Repo {
+        #[serde(flatten)]
+        merge: RawRepoMerge,
+        default_branch_ref: Option<Branch>,
+    }
+    #[derive(Deserialize)]
+    struct Data {
+        repository: Repo,
+        search: Nodes<RawApproved>,
+    }
+    #[derive(Deserialize)]
+    struct Answer {
+        data: Data,
+    }
+    let Answer { data } = serde_json::from_str(json).map_err(|source| GitError::Json {
+        what: "gh api graphql approved pullRequests".into(),
+        source,
+    })?;
+    let merge = data.repository.merge.settings();
+    let default = data.repository.default_branch_ref.map(|b| b.name);
+    let method = merge
+        .default
+        .or_else(|| merge.methods.first().copied())
+        .unwrap_or(MergeMethod::Merge);
+    let mut out: Vec<ApprovedPr> = data
+        .search
+        .nodes
+        .into_iter()
+        .filter(|r| r.state == "OPEN" && r.approved())
+        .map(|r| ApprovedPr {
+            block: if merge.can_merge {
+                merge_block(r.is_draft, &r.mergeable, &r.merge_state_status).or_else(|| {
+                    // Said only where the base branch's rules want it up to date.
+                    (r.merge_state_status == "BEHIND")
+                        .then_some("This branch is out-of-date with the base branch")
+                })
+            } else {
+                Some("You don't have write access to this repository")
+            },
+            into_default: default.as_ref() == Some(&r.base_ref_name),
+            checks: r
+                .commits
+                .nodes
+                .into_iter()
+                .find_map(|n| n.commit.status_check_rollup)
+                .map(|c| c.state)
+                .unwrap_or_default(),
+            method,
+            head_oid: r.head_ref_oid,
+            base: r.base_ref_name,
+            pr: PullRequest {
+                number: r.number,
+                title: r.title,
+                url: r.url,
+                author: r.author.map(|a| a.login).unwrap_or_default(),
+                head: r.head_ref_name,
+                draft: r.is_draft,
+            },
+        })
+        .collect();
+    out.sort_by_key(|a| a.pr.number);
+    Ok(out)
 }
 
 /// Merge pull request `number` by `method` — only if its head is still `head` (the commit
-/// you looked at), so a push made meanwhile isn't merged unseen (`gh pr merge`).
+/// you looked at), so a push made meanwhile isn't merged unseen (`gh pr merge`). Right after
+/// another merge into the same base GitHub may still be catching up and say the base branch
+/// was modified: it's asked again, twice, so this can take some seconds.
 pub fn merge(dir: &Path, number: u64, method: MergeMethod, head: &str) -> Result<()> {
     let flag = match method {
         MergeMethod::Merge => "--merge",
@@ -1550,6 +1754,16 @@ pub fn merge(dir: &Path, number: u64, method: MergeMethod, head: &str) -> Result
     let mut args = vec!["pr", "merge", &n, flag];
     if !head.is_empty() {
         args.extend(["--match-head-commit", head]);
+    }
+    for _ in 0..2 {
+        match gh(dir, &args) {
+            Err(GitError::Command { stderr, .. })
+                if stderr.contains("Base branch was modified") =>
+            {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+            }
+            r => return r.map(|_| ()),
+        }
     }
     gh(dir, &args).map(|_| ())
 }
@@ -2476,6 +2690,48 @@ mod tests {
         let heads = parse_open_heads(raw).unwrap();
         assert!(!heads.contains_key("main"));
         assert_eq!(heads["chore/demos"].number, 6);
+    }
+
+    /// What merging your approved pull requests goes by: an approval someone else's request
+    /// for changes still stands against isn't one, and a stacked or blocked one says so.
+    #[test]
+    fn approved_prs_say_what_they_merge_into_and_what_blocks_them() {
+        let pr = |n: u64, base: &str, decision: &str, reviews: &str, state: &str| {
+            format!(
+                r#"{{"number":{n},"title":"t","url":"u{n}","state":"OPEN","isDraft":false,"author":{{"login":"me"}},
+                "headRefName":"b{n}","headRefOid":"o{n}","baseRefName":"{base}",
+                "mergeable":"MERGEABLE","mergeStateStatus":"{state}","reviewDecision":{decision},
+                "latestOpinionatedReviews":{{"nodes":[{reviews}]}},
+                "commits":{{"nodes":[{{"commit":{{"statusCheckRollup":{{"state":"SUCCESS"}}}}}}]}}}}"#
+            )
+        };
+        let (yes, no) = (
+            r#"{"state":"APPROVED"}"#,
+            r#"{"state":"CHANGES_REQUESTED"}"#,
+        );
+        let json = format!(
+            r#"{{"data":{{"repository":{{"mergeCommitAllowed":true,"squashMergeAllowed":true,
+            "rebaseMergeAllowed":false,"viewerDefaultMergeMethod":"SQUASH",
+            "viewerPermission":"WRITE","defaultBranchRef":{{"name":"main"}}}},
+            "search":{{"nodes":[{},{},{},{}]}}}}}}"#,
+            pr(9, "b4", r#""APPROVED""#, yes, "CLEAN"),
+            // No rule asks for reviews here, so GitHub makes no decision.
+            pr(4, "main", "null", yes, "BEHIND"),
+            pr(5, "main", "null", &format!("{yes},{no}"), "CLEAN"),
+            pr(6, "main", r#""REVIEW_REQUIRED""#, yes, "BLOCKED"),
+        );
+        let got = parse_approved(&json).unwrap();
+        let seen: Vec<_> = got
+            .iter()
+            .map(|a| (a.pr.number, a.into_default, a.block.is_some(), a.method))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                (4, true, true, MergeMethod::Squash),
+                (9, false, false, MergeMethod::Squash)
+            ]
+        );
     }
 
     #[test]
