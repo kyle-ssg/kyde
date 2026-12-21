@@ -17,7 +17,7 @@ workflows:
     '.github/workflows/release.yml':
         - 'actions/checkout@v7.0.1'
         - 'dtolnay/rust-toolchain@stable'
-        - 'googleapis/release-please-action@v5.0.0'
+        - 'googleapis/release-please-action@v5.0.3'
 dependencies:
     'actions/checkout@v7.0.1':
         ref: 'v7.0.1'
@@ -44,9 +44,9 @@ dependencies:
         commit: 'sha1-bb119f768ea239e765aeaef5769558d4f21213aa'
         owner_id: 44887257
         repo_id: 228054692
-    'googleapis/release-please-action@v5.0.0':
-        ref: 'v5.0.0'
-        commit: 'sha1-45996ed1f6d02564a971a2fa1b5860e934307cf7'
+    'googleapis/release-please-action@v5.0.3':
+        ref: 'v5.0.3'
+        commit: 'sha1-551209b7dd10cb61b2fbcdce28aa097d1e689759'
         owner_id: 16785467
         repo_id: 262236530
     'swatinem/rust-cache@v2.9.3':
