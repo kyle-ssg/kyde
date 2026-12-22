@@ -2082,6 +2082,9 @@ pub(crate) struct Feedback {
     /// The file it's on (`None`: the pull request as a whole).
     pub path: Option<String>,
     pub line: Option<u64>,
+    /// The review thread it's in, by its first comment's id — where a reply goes (`None`: not
+    /// in one, so the reply is a comment on the pull request).
+    pub thread: Option<u64>,
     /// Its thread's earlier comments, for context: `(author, markdown body)`.
     pub context: Vec<(String, String)>,
     /// What to act on: `(author, markdown body)`.
@@ -2145,7 +2148,8 @@ fn feedback_prompted_in(session: impl std::io::BufRead, number: u64) -> Option<S
 }
 
 /// The prompt that hands review feedback on `pr` to an agent in its worktree: each item with
-/// where it is, who said it and what (quoted), then how to go about it. The comments are
+/// where it is, who said it and what (quoted), then how to go about it: make the changes,
+/// review them, push, and reply to each comment. The comments are
 /// third-party text typed into a terminal, so control characters are dropped (only line
 /// breaks stay) and every line is wrapped to [`PROMPT_LINE_MAX`].
 pub(crate) fn feedback_prompt(pr: &kyde_git::github::PullRequest, items: &[Feedback]) -> String {
@@ -2176,7 +2180,12 @@ pub(crate) fn feedback_prompt(pr: &kyde_git::github::PullRequest, items: &[Feedb
             (Some(p), None) => typeable(p),
             (None, _) => "On the pull request as a whole".into(),
         };
-        push_wrapped(&mut out, "", &format!("{}. {at}", i + 1));
+        let thread = f.thread.map(|id| format!(" (thread {id})"));
+        push_wrapped(
+            &mut out,
+            "",
+            &format!("{}. {at}{}", i + 1, thread.unwrap_or_default()),
+        );
         let tagged = f.context.iter().map(|c| (c, " (earlier in the thread)"));
         for ((author, body), tag) in tagged.chain(f.comments.iter().map(|c| (c, ""))) {
             push_wrapped(&mut out, "   ", &format!("{}{tag}:", typeable(author)));
@@ -2187,10 +2196,25 @@ pub(crate) fn feedback_prompt(pr: &kyde_git::github::PullRequest, items: &[Feedb
     push_wrapped(
         &mut out,
         "",
-        "For each one, check the current code first (it may have changed since), then make \
-         the change. If a comment is unclear, or you think it's wrong, say so instead of \
-         guessing. Run the tests when you're done. Don't commit, push or reply on GitHub \
-         unless I ask you to.",
+        &format!(
+            "For each one, check the current code first (it may have changed since), then make \
+             the change. If a comment is unclear, or you think it's wrong, don't guess: leave \
+             it, without a reply, and tell me why. Then, without asking me first:\n\
+             - Run the tests, and review your whole diff as a strict reviewer would: it does \
+             what each comment asked, breaks nothing and changes nothing else. Fix what you \
+             find.\n\
+             - Commit only what you changed for this, and push it to the pull request's \
+             branch. Never force-push: if the push is refused, stop and tell me.\n\
+             - Once it's pushed, reply on GitHub to each comment you acted on, or found \
+             already done: a line or two on what changed, and the commit. Leave the threads \
+             for their reviewers to resolve.\n\
+             To reply in a thread, by its number above:\n\
+             gh api \"repos/{{owner}}/{{repo}}/pulls/{n}/comments/<thread>/replies\" -f \
+             body=\"<reply>\"\n\
+             To reply to anything without a thread number:\n\
+             gh pr comment {n} --body \"<reply>\"",
+            n = pr.number
+        ),
     );
     out.trim_end().to_string()
 }
@@ -3048,6 +3072,7 @@ mod tests {
         let item = Feedback {
             path: None,
             line: None,
+            thread: None,
             context: Vec::new(),
             comments: vec![("ana".into(), "Rename this.".into())],
         };
@@ -3109,6 +3134,7 @@ mod tests {
             &[Feedback {
                 path: Some("src/main.rs".into()),
                 line: Some(12),
+                thread: Some(9001),
                 context: vec![("bob".into(), "Why?".into())],
                 comments: vec![("alice".into(), body)],
             }],
@@ -3120,7 +3146,9 @@ mod tests {
             .all(|l| l.len() <= PROMPT_LINE_MAX + 1));
         for kept in [
             "#42",
-            "src/main.rs:12",
+            // Where its reply goes.
+            "src/main.rs:12 (thread 9001)",
+            "pulls/42/comments/<thread>/replies",
             "alice:",
             "> Rename this.",
             r"it\'s",
