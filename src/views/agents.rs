@@ -4530,6 +4530,7 @@ impl Kyde {
         let one = |author: &str, body: &str| crate::agents::Feedback {
             path: None,
             line: None,
+            thread: None,
             context: Vec::new(),
             comments: vec![(author.to_string(), body.to_string())],
         };
@@ -4553,6 +4554,7 @@ impl Kyde {
                     Some(crate::agents::Feedback {
                         path: Some(th.path.clone()),
                         line: th.line,
+                        thread: Some(th.root),
                         context: th.comments.get(..k)?.iter().map(pair).collect(),
                         comments: vec![pair(th.comments.get(k)?)],
                     })
@@ -5820,8 +5822,8 @@ impl Kyde {
                     .pb_4()
                     .child(note(
                         "Each ticked pull request gets an agent in its own pr-<n> worktree: a \
-                         review for the ones you're asked to review, the unresolved review \
-                         threads on your own."
+                         review for the ones you're asked to review; on your own, one that \
+                         makes the changes the comments ask for, pushes them and replies."
                             .into(),
                     ))
                     .when(rows.is_empty(), |d| {
@@ -9401,7 +9403,8 @@ impl Kyde {
                 };
                 btn_primary("agents-gh-action-all", "Action comments")
                     .tooltip(ui::tip(format!(
-                        "Hand the {what} to an agent in this PR's worktree"
+                        "Hand the {what} to an agent in this PR's worktree: it makes the \
+                         changes, reviews them, pushes and replies"
                     )))
                     .on_mouse_down(
                         MouseButton::Left,
@@ -12995,6 +12998,7 @@ fn talk_feedback(
     (!comments.is_empty()).then(|| crate::agents::Feedback {
         path: None,
         line: None,
+        thread: None,
         context: Vec::new(),
         comments,
     })
@@ -13008,6 +13012,7 @@ fn unresolved_feedback(threads: &[kyde_git::github::ReviewThread]) -> Vec<crate:
         .map(|t| crate::agents::Feedback {
             path: Some(t.path.clone()),
             line: t.line,
+            thread: Some(t.root),
             context: Vec::new(),
             comments: t
                 .comments
@@ -13194,7 +13199,8 @@ fn action_comment_btn(
         .flex_none()
         .text_size(px(theme::get().ui_font_size - 2.0))
         .tooltip(ui::tip(
-            "Hand this comment to an agent in the PR's worktree",
+            "Hand this comment to an agent in the PR's worktree: it makes the change, \
+             reviews it, pushes and replies",
         ))
         .on_mouse_down(
             MouseButton::Left,
