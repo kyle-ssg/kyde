@@ -24,7 +24,7 @@ use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Direction, Line, Point as GridPoint, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::sync::FairMutex;
-use alacritty_terminal::term::cell::{Cell, Flags};
+use alacritty_terminal::term::cell::{Cell, Flags, LineLength};
 use alacritty_terminal::term::search::{Match, RegexIter, RegexSearch};
 use alacritty_terminal::term::{test::TermSize, Config, Term, TermMode};
 use alacritty_terminal::tty::{self, Options as PtyOptions, Shell};
@@ -1081,7 +1081,7 @@ impl TerminalView {
     /// Linux: a finished mouse selection also becomes the PRIMARY selection.
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     fn selection_to_primary(&self, cx: &mut Context<Self>) {
-        if let Some(text) = self.term.lock().selection_to_string() {
+        if let Some(text) = selected_text(&self.term.lock()) {
             if !text.is_empty() {
                 cx.write_to_primary(gpui::ClipboardItem::new_string(text));
             }
@@ -1663,7 +1663,7 @@ impl TerminalView {
 
     /// Copy the current selection to the clipboard (Cmd-C). No-op with no selection.
     fn copy_selection(&mut self, cx: &mut Context<Self>) {
-        if let Some(text) = self.term.lock().selection_to_string() {
+        if let Some(text) = selected_text(&self.term.lock()) {
             if !text.is_empty() {
                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
             }
@@ -2272,6 +2272,187 @@ fn prompt_text<T>(term: &Term<T>, line: Line) -> String {
         .collect::<String>()
         .trim()
         .to_string()
+}
+
+/// The bar Claude Code draws down the left of a quote, a space before its text. (A table's
+/// `│` is another character, and stays.)
+const QUOTE_BAR: char = '▎';
+
+/// The columns Claude Code sets a reply in by: "⏺ " on its first row, blank on the rest.
+const REPLY_INDENT: usize = 2;
+
+/// Whether `line` is a row the terminal itself wrapped the one above onto.
+fn wrapped_onto<T>(term: &Term<T>, line: Line) -> bool {
+    line > term.topmost_line()
+        && term.grid()[Line(line.0 - 1)][term.last_column()]
+            .flags
+            .contains(Flags::WRAPLINE)
+}
+
+/// Whether `line` begins one of Claude Code's replies ("⏺ ", or "● " off macOS), or ends the
+/// one above it: a tool's output ("  ⎿ "), or anything else at the left edge. `None` for a row
+/// that carries on whatever it's under.
+fn reply_begins<T>(term: &Term<T>, line: Line) -> Option<bool> {
+    let row = &term.grid()[line];
+    if wrapped_onto(term, line) {
+        return None;
+    }
+    match (row[Column(0)].c, row[Column(REPLY_INDENT)].c) {
+        ('⏺' | '●', _) => Some(true),
+        (' ', '⎿') => Some(false),
+        (' ', _) => None,
+        _ => Some(false),
+    }
+}
+
+/// A row of a reply of Claude Code's, as it's laid out on the grid.
+struct ReplyRow {
+    /// Where its text can begin: past the reply's indent and any quote bars.
+    frame: usize,
+    bars: usize,
+    /// Where its text does begin, and the columns its first word takes.
+    indent: usize,
+    word: usize,
+    /// Where a row that carries this one on may begin, other than at `frame`: under the text
+    /// of the list item they're in.
+    hang: usize,
+    /// It opens a list item.
+    item: bool,
+    /// The column its text ends before.
+    end: usize,
+}
+
+impl ReplyRow {
+    /// `line` as a reply's row — `None` when nothing in it wraps: it's blank, or a table's.
+    fn read<T>(term: &Term<T>, line: Line) -> Option<Self> {
+        let (row, cols) = (&term.grid()[line], term.columns());
+        let blank = |c: usize| {
+            row[Column(c)].c == ' ' && !row[Column(c)].flags.contains(Flags::WIDE_CHAR_SPACER)
+        };
+        let (frame, bars) = reply_frame(term, line);
+        let indent = (frame..cols).find(|&c| !blank(c))?;
+        if matches!(row[Column(indent)].c, '\u{2500}'..='\u{257f}') {
+            return None;
+        }
+        let word = (indent..cols).take_while(|&c| !blank(c)).count();
+        let first: String = (indent..indent + word).map(|c| row[Column(c)].c).collect();
+        let item = matches!(first.as_str(), "-" | "*" | "•")
+            || first.strip_suffix(['.', ')']).is_some_and(|n| {
+                (1..=3).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit())
+                    || n.len() == 1 && n.bytes().all(|b| b.is_ascii_lowercase())
+            });
+        Some(Self {
+            frame,
+            bars,
+            indent,
+            word,
+            hang: if item { indent + word + 1 } else { frame },
+            item,
+            end: row.line_length().0,
+        })
+    }
+
+    /// Whether `next`, the row under this one, is the rest of the same line: Claude Code
+    /// breaks its text itself, where the next word would go past the last of the `cols`
+    /// columns. Text it printed at another width stays broken — nothing on the grid tells
+    /// that from lines of their own — and so does a line set in further than the text around
+    /// it: that's code, and the row under it is as likely its next line.
+    fn runs_onto(&self, next: &Self, cols: usize) -> bool {
+        self.end + 1 + next.word > cols
+            && self.bars == next.bars
+            && !next.item
+            && (self.item || self.indent == self.frame || self.indent == self.hang)
+            && (next.indent == next.frame || next.indent == self.hang)
+    }
+}
+
+/// The columns before `line`'s text in a reply of Claude Code's — its indent, and the bars of
+/// the quotes it's in — and how many bars those are.
+fn reply_frame<T>(term: &Term<T>, line: Line) -> (usize, usize) {
+    let row = &term.grid()[line];
+    let (mut frame, mut bars) = (REPLY_INDENT, 0);
+    while let Some(bar) = (frame..term.columns())
+        .find(|&c| row[Column(c)].c != ' ')
+        .filter(|&c| row[Column(c)].c == QUOTE_BAR)
+    {
+        frame = bar + 2;
+        bars += 1;
+    }
+    (frame, bars)
+}
+
+/// The selection as text to paste somewhere else. What's in a reply of Claude Code's comes out
+/// as it was written, not as it's drawn: without the indent and the bars down a quote, and with
+/// the lines it broke to fit the pane whole again. Anything else is copied as it stands.
+fn selected_text<T>(term: &Term<T>) -> Option<String> {
+    let as_drawn = term.selection_to_string()?;
+    let range = term.selection.as_ref()?.to_range(term)?;
+    let (start, end) = (range.start, range.end);
+    let (cols, last) = (term.columns(), term.last_column());
+    if cols <= REPLY_INDENT {
+        return Some(as_drawn);
+    }
+    let mut in_reply = (term.topmost_line().0..=start.line.0)
+        .rev()
+        .find_map(|l| reply_begins(term, Line(l)))
+        .unwrap_or(false);
+    let mut out = String::new();
+    // The row above, when it's one the next may carry on.
+    let mut above: Option<ReplyRow> = None;
+    let mut line = start.line;
+    while line <= end.line {
+        let first = line;
+        while line < end.line && wrapped_onto(term, Line(line.0 + 1)) {
+            line = Line(line.0 + 1);
+        }
+        in_reply = reply_begins(term, first).unwrap_or(in_reply);
+        let mut from = if first == start.line {
+            start
+        } else {
+            GridPoint::new(first, Column(0))
+        };
+        let to = if line == end.line {
+            end
+        } else {
+            GridPoint::new(line, last)
+        };
+        if in_reply && !wrapped_onto(term, first) {
+            from.column = from.column.max(Column(reply_frame(term, first).0));
+        }
+        let text = if from > to || from.column > last {
+            String::new()
+        } else {
+            term.bounds_to_string(from, to)
+        };
+        let mut row = (in_reply && first == line && !wrapped_onto(term, first))
+            .then(|| ReplyRow::read(term, first))
+            .flatten();
+        match (&above, &mut row) {
+            (Some(a), Some(r)) if a.runs_onto(r, cols) => {
+                r.hang = a.hang;
+                // A word too long for a row of its own is cut at the edge; the rest are moved
+                // down whole, and the space before them dropped.
+                let cut = out.chars().rev().take_while(|c| !c.is_whitespace()).count();
+                if a.end < cols || cut + r.word <= cols - r.indent {
+                    out.push(' ');
+                }
+                out.push_str(text.trim_start());
+            }
+            _ => {
+                if first != start.line {
+                    out.push('\n');
+                }
+                out.push_str(&text);
+            }
+        }
+        above = row;
+        line = Line(line.0 + 1);
+    }
+    // A triple-click's line comes with its line break.
+    if as_drawn.ends_with('\n') && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    Some(out)
 }
 
 /// Dropped paths as the terminal's shell takes them: one quoted word each, space-separated,
@@ -4214,6 +4395,81 @@ mod tests {
         let before = rows(&term);
         assert!(!clear_above_claude_box(&mut term));
         assert_eq!(rows(&term), before);
+    }
+
+    /// What `selected_text` makes of a drag from `from` to `to` (column, row) over `rows`.
+    fn copied(cols: usize, rows: &[&str], from: (usize, i32), to: (usize, i32)) -> String {
+        let mut term = term_with(cols, rows.len() + 1, rows.join("\r\n").as_bytes());
+        let at = |(col, row)| GridPoint::new(Line(row), Column(col));
+        let mut selection = Selection::new(SelectionType::Simple, at(from), Side::Left);
+        selection.update(at(to), Side::Right);
+        term.selection = Some(selection);
+        selected_text(&term).unwrap()
+    }
+
+    /// A quote in Claude Code's reply is copied as the text it quotes: no bars, no indent, and
+    /// the lines Claude broke at the pane's edge whole again — but not two list items, or two
+    /// short lines, run together.
+    #[test]
+    fn a_quote_in_claudes_reply_is_copied_as_its_text() {
+        let rows = [
+            "⏺ Yes, send it:",
+            "",
+            "  ▎ Both are live. For you:",
+            "  ▎",
+            "  ▎ 1. Merge number twenty-two",
+            "  ▎ 2. On the limit, is it per",
+            "  ▎ keyword or per half?",
+            "  ▎ 3. Bye.",
+            "",
+            "  Then a reply that goes past",
+            "  the edge:",
+            "  - an item that also wraps in",
+            "    the pane",
+        ];
+        let quote = "Both are live. For you:\n\n1. Merge number twenty-two\n\
+                     2. On the limit, is it per keyword or per half?\n3. Bye.";
+        // From its first letter, from the gap before it, and from the edge of the pane.
+        for col in [4, 3, 0] {
+            assert_eq!(copied(30, &rows, (col, 2), (29, 7)), quote, "from {col}");
+        }
+        assert_eq!(
+            copied(30, &rows, (0, 9), (29, 12)),
+            "Then a reply that goes past the edge:\n- an item that also wraps in the pane"
+        );
+    }
+
+    /// Copying keeps what isn't Claude's layout: code's own lines and indents, a table's
+    /// borders, a word cut at the edge as one word — and, outside a reply, every column.
+    #[test]
+    fn copying_leaves_code_tables_and_other_output_alone() {
+        let code = [
+            "⏺ Run:",
+            "",
+            "  fn main() {",
+            "      let a = first(1);",
+            "      let b = second(2);",
+            "  }",
+        ];
+        assert_eq!(
+            copied(24, &code, (0, 2), (23, 5)),
+            "fn main() {\n    let a = first(1);\n    let b = second(2);\n}"
+        );
+        let table = ["⏺ So:", "  │ one │ two    │", "  │ six │ seven  │"];
+        assert_eq!(
+            copied(18, &table, (0, 1), (17, 2)),
+            "│ one │ two    │\n│ six │ seven  │"
+        );
+        let url = ["⏺ See", "  https://a.test/one/", "  two/three/four now"];
+        assert_eq!(
+            copied(21, &url, (2, 1), (20, 2)),
+            "https://a.test/one/two/three/four now"
+        );
+        let tool = ["⏺ Bash(cat f)", "  ⎿  ▎ one two", "     three", "$ cat f"];
+        assert_eq!(
+            copied(14, &tool, (0, 1), (13, 3)),
+            "  ⎿  ▎ one two\n     three\n$ cat f"
+        );
     }
 
     /// Perf guard (see CLAUDE.md "Performance regression tests"): every frame finds the
