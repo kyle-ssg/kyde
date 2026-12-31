@@ -3,7 +3,8 @@
 //! its own buffer;
 //! stepping past its first / last match goes on into the next tab in the sidebar's order that
 //! has one, showing that tab and selecting its worktree. The bar's count takes in every tab's
-//! matches, counted here off the UI thread.
+//! matches, counted here off the UI thread. It looks in the messages you sent alone, unless the
+//! bar's "Replies" is ticked (`terminal::FindQuery`).
 
 use super::*;
 use crate::terminal::{FindScope, Searcher, TerminalView};

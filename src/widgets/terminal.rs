@@ -378,6 +378,10 @@ struct TermFind {
     regex: Option<RegexSearch>,
     /// Where a scoped find looks ([`TerminalView::scoped_find`]).
     scope: FindScope,
+    /// "Replies" is ticked: a scoped find takes in everything, not just your messages.
+    replies: bool,
+    /// Whether the last scan kept to your messages ([`TermFind::keeps_to_yours`]).
+    mine: bool,
     /// Matches in the scope's other tabs before and after this one, as Kyde last counted them
     /// (`None` = not counted yet for this query + scope).
     elsewhere: Option<(usize, usize)>,
@@ -393,6 +397,15 @@ struct TermFind {
     scanned: Option<Instant>,
     /// The re-count held back by [`FIND_RESCAN`], so one still follows the last output.
     rescan: Option<gpui::Task<()>>,
+}
+
+impl TermFind {
+    /// Whether a scoped find of `term` keeps to the messages you sent: unless "Replies" is
+    /// ticked, or it's on just this tab and that holds none (a shell's), which it searches
+    /// whole.
+    fn keeps_to_yours<T>(&self, term: &Term<T>) -> bool {
+        !self.replies && (self.scope != FindScope::Tab || last_prompt(term).is_some())
+    }
 }
 
 /// Which match a find scan lands on.
@@ -422,6 +435,14 @@ pub enum FindScope {
     All,
 }
 
+/// What a scoped find looks for, in every tab it searches.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct FindQuery {
+    pub text: String,
+    /// Only in the messages you sent, not in the replies.
+    pub mine: bool,
+}
+
 /// A step went past this tab's first / last match (a scoped find hands it on instead).
 struct AtEdge;
 
@@ -432,13 +453,13 @@ pub struct Searcher(Arc<FairMutex<Term<EventProxy>>>);
 
 /// How many times each of `terms` holds `query`, as the find bar matches it (literal,
 /// smart-case). Locks each in turn — run it off the UI thread.
-pub fn count_matches(terms: &[Searcher], query: &str) -> Vec<usize> {
-    let Ok(mut regex) = RegexSearch::new(&literal_regex(query)) else {
+pub fn count_matches(terms: &[Searcher], query: &FindQuery) -> Vec<usize> {
+    let Ok(mut regex) = RegexSearch::new(&literal_regex(&query.text)) else {
         return vec![0; terms.len()];
     };
     terms
         .iter()
-        .map(|s| scan_all(&s.0.lock(), &mut regex).len())
+        .map(|s| scan_all(&s.0.lock(), &mut regex, query.mine).len())
         .collect()
 }
 
@@ -1249,10 +1270,13 @@ impl TerminalView {
     }
 
     /// Open the find bar with its query selected, so typing replaces it — a scoped one on
-    /// `scope` (⌘F this worktree, ⌘⇧F every worktree).
+    /// `scope` (⌘F this tab, ⌘⇧F every worktree), in just your messages to begin with.
     fn open_find(&mut self, scope: FindScope, window: &mut Window, cx: &mut Context<Self>) {
         let scoped = self.scoped_find;
         let f = self.find_state(cx);
+        if !f.open {
+            f.replies = false;
+        }
         f.open = true;
         if scoped && f.scope != scope {
             f.scope = scope;
@@ -1292,6 +1316,8 @@ impl TerminalView {
                 text: String::new(),
                 regex: None,
                 scope: FindScope::default(),
+                replies: false,
+                mine: false,
                 elsewhere: None,
                 claim_focus: false,
                 cur: None,
@@ -1362,10 +1388,31 @@ impl TerminalView {
     fn set_find_scope(&mut self, scope: FindScope, cx: &mut Context<Self>) {
         if let Some(f) = self.find.as_mut().filter(|f| f.scope != scope) {
             f.scope = scope;
-            f.elsewhere = None;
-            self.find_changed(cx);
-            cx.notify();
+            self.find_refilter(cx);
         }
+    }
+
+    /// Search the replies too, or just your messages (the bar's "Replies" tick).
+    fn toggle_find_replies(&mut self, cx: &mut Context<Self>) {
+        if let Some(f) = self.find.as_mut() {
+            f.replies = !f.replies;
+            self.find_refilter(cx);
+        }
+    }
+
+    /// What the find takes in changed, its query didn't: stay on the current match if it still
+    /// counts, else land afresh.
+    fn find_refilter(&mut self, cx: &mut Context<Self>) {
+        self.find_scan(Pick::Keep);
+        let lost = self.find.as_mut().is_some_and(|f| {
+            f.elsewhere = None;
+            f.cur.is_none()
+        });
+        if let Some(m) = lost.then(|| self.find_scan(Pick::Fresh)).flatten() {
+            self.reveal(&m);
+        }
+        self.find_changed(cx);
+        cx.notify();
     }
 
     /// Step to the next match up or down the buffer and bring it into view. Past the first /
@@ -1401,27 +1448,30 @@ impl TerminalView {
     /// `false` (nothing changed) when this tab has no match.
     pub fn find_land(
         &mut self,
-        query: &str,
+        query: &FindQuery,
         scope: FindScope,
         older: bool,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Ok(mut regex) = RegexSearch::new(&literal_regex(query)) else {
+        let Ok(mut regex) = RegexSearch::new(&literal_regex(&query.text)) else {
             return false;
         };
-        if scan_all(&self.term.lock(), &mut regex).is_empty() {
+        if scan_all(&self.term.lock(), &mut regex, query.mine).is_empty() {
             return false;
         }
+        let text = query.text.clone();
         let f = self.find_state(cx);
         let input = f.query.clone();
         (f.open, f.claim_focus, f.scope, f.elsewhere, f.cur) = (true, true, scope, None, None);
-        f.text = query.to_string();
+        f.replies = !query.mine;
+        f.text.clone_from(&text);
         f.regex = Some(regex);
         input.update(cx, |e, cx| {
-            if e.text() != query {
-                e.set_content(query.to_string(), crate::Lang::PlainText, cx);
+            let n = text.len();
+            if e.text() != text {
+                e.set_content(text, crate::Lang::PlainText, cx);
             }
-            e.select_range(0..query.len(), cx);
+            e.select_range(0..n, cx);
         });
         let pick = if older { Pick::Newest } else { Pick::Oldest };
         if let Some(m) = self.find_scan(pick) {
@@ -1433,11 +1483,14 @@ impl TerminalView {
     }
 
     /// An open scoped find's query and scope (`None` when closed or empty).
-    pub fn find_query(&self) -> Option<(String, FindScope)> {
+    pub fn find_query(&self) -> Option<(FindQuery, FindScope)> {
         self.find
             .as_ref()
             .filter(|f| f.open && self.scoped_find && f.regex.is_some())
-            .map(|f| (f.text.clone(), f.scope))
+            .map(|f| {
+                let (text, mine) = (f.text.clone(), f.mine);
+                (FindQuery { text, mine }, f.scope)
+            })
     }
 
     /// Kyde counted the scope's other tabs: `before` / `after` this one, in its order.
@@ -1486,12 +1539,13 @@ impl TerminalView {
             return Ok(None);
         };
         f.scanned = Some(Instant::now());
+        let term = self.term.lock();
+        f.mine = self.scoped_find && f.keeps_to_yours(&term);
         let Some(regex) = f.regex.as_mut() else {
             (f.cur, f.count, f.index) = (None, 0, 0);
             return Ok(None);
         };
-        let term = self.term.lock();
-        let all = scan_all(&term, regex);
+        let all = scan_all(&term, regex, f.mine);
         let grid = term.grid();
         let (hist, off) = (grid.history_size(), grid.display_offset());
         let now = f.cur.as_ref().and_then(|c| shifted(&term, c));
@@ -1561,8 +1615,7 @@ impl TerminalView {
             Line(term.screen_lines() as i32 - 1 - off),
             term.last_column(),
         );
-        let on_screen: Vec<Match> =
-            RegexIter::new(top, bottom, Direction::Right, &term, regex).collect();
+        let on_screen = scan(&term, regex, top, bottom, f.mine);
         // Only outlined where a match still is: with the scrollback full, output scrolls the
         // text without moving any count `shifted` can follow.
         let cur = f
@@ -2119,11 +2172,34 @@ fn literal_regex(query: &str) -> String {
     out
 }
 
-/// Every match of `regex` in `term` — scrollback and screen — top to bottom.
-fn scan_all<T>(term: &Term<T>, regex: &mut RegexSearch) -> Vec<Match> {
+/// Every match of `regex` in `term` — scrollback and screen — top to bottom; with `mine`, only
+/// those in the messages you sent.
+fn scan_all<T>(term: &Term<T>, regex: &mut RegexSearch, mine: bool) -> Vec<Match> {
     let start = GridPoint::new(term.topmost_line(), Column(0));
     let end = GridPoint::new(term.bottommost_line(), term.last_column());
-    RegexIter::new(start, end, Direction::Right, term, regex).collect()
+    scan(term, regex, start, end, mine)
+}
+
+/// [`scan_all`] of just `start` to `end`.
+fn scan<T>(
+    term: &Term<T>,
+    regex: &mut RegexSearch,
+    start: GridPoint,
+    end: GridPoint,
+    mine: bool,
+) -> Vec<Match> {
+    let mut found: Vec<Match> = RegexIter::new(start, end, Direction::Right, term, regex).collect();
+    if mine && !found.is_empty() {
+        let rows = usize::try_from(end.line.0 - start.line.0 + 1).unwrap_or(0);
+        let yours = prompt_rows(term, start.line, rows);
+        found.retain(|m| {
+            usize::try_from(m.start().line.0 - start.line.0)
+                .ok()
+                .and_then(|r| yours.get(r))
+                .is_some_and(Option::is_some)
+        });
+    }
+    found
 }
 
 /// Where a find's current match `(m, history size, scroll offset)` is now. Output pushes
@@ -2855,6 +2931,15 @@ impl TerminalView {
                     f.scope == scope,
                     tip,
                     cx.listener(move |this, _e, _w, cx| this.set_find_scope(scope, cx)),
+                );
+            }
+            // A tab with none of your messages (a shell's) is searched whole: nothing to tick.
+            if f.mine || f.replies {
+                bar = bar.toggle(
+                    "Replies",
+                    f.replies,
+                    "Search everything, not just your messages",
+                    cx.listener(|this, _e, _w, cx| this.toggle_find_replies(cx)),
                 );
             }
         }
@@ -4245,7 +4330,7 @@ mod tests {
         parser.advance(&mut term, out.as_bytes());
         let count = |q: &str, term: &Term<_>| {
             let mut re = RegexSearch::new(&literal_regex(q)).unwrap();
-            scan_all(term, &mut re).len()
+            scan_all(term, &mut re, false).len()
         };
         let t0 = Instant::now();
         let fox = count("fox", &term);
@@ -4274,11 +4359,11 @@ mod tests {
             alacritty_terminal::vte::ansi::Processor::new();
         let mut re = RegexSearch::new(&literal_regex("needle")).unwrap();
         parser.advance(&mut term, b"needle\r\n");
-        let m = scan_all(&term, &mut re).remove(0);
+        let m = scan_all(&term, &mut re, false).remove(0);
         let cur = (m, term.grid().history_size(), 0);
         parser.advance(&mut term, b"1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n");
         let now = shifted(&term, &cur).unwrap();
-        assert_eq!(now, scan_all(&term, &mut re)[0]);
+        assert_eq!(now, scan_all(&term, &mut re, false)[0]);
         term.scroll_display(Scroll::Delta(3));
         let cur = (now, term.grid().history_size(), 3);
         // What `clear` sends.
@@ -4348,6 +4433,26 @@ mod tests {
         assert_eq!(prompt_before(&term, Line(0)), Some(second));
         assert_eq!(prompt_before(&term, Line(b)), Some(first));
         assert_eq!(prompt_before(&term, Line(a)), None);
+    }
+
+    /// An agent tab's find keeps to the messages you sent, down to their last wrapped row: not
+    /// the reply, nor the draft in Claude's box.
+    #[test]
+    fn find_in_your_messages_leaves_out_the_replies() {
+        let term = term_with(
+            40,
+            10,
+            "\x1b[48;2;55;55;55m❯ a pebble, and then\r\n  a pebble\x1b[49m\r\n\r\n\
+             ⏺ which pebble?\r\n\r\n────\r\n❯\u{a0}pebble\r\n────"
+                .as_bytes(),
+        );
+        let mut re = RegexSearch::new(&literal_regex("pebble")).unwrap();
+        let mut rows = |mine| -> Vec<i32> {
+            let found = scan_all(&term, &mut re, mine);
+            found.iter().map(|m| m.start().line.0).collect()
+        };
+        assert_eq!(rows(true), [0, 1]);
+        assert_eq!(rows(false), [0, 1, 3, 6]);
     }
 
     /// ⌘K in Claude Code clears everything it has written above its input box — scrollback
