@@ -1989,7 +1989,7 @@ struct PrFeedback {
 struct AgentFind {
     /// Bumped per count asked for; a count lands only if no newer one was.
     gen: u64,
-    query: String,
+    query: terminal::FindQuery,
     /// Matches per tab id.
     counts: std::collections::HashMap<String, usize>,
 }
@@ -10040,7 +10040,8 @@ mod gpui_smoke_tests {
     /// An agent tab's ⌘F finds in just that tab: stepping past its matches (none here) stays
     /// put. ⌘⇧F widens it to every worktree's tabs: the step then shows the worktree whose tab
     /// has one, its find carried over with the keyboard in its box — and with no other tab to
-    /// go on to, the next step wraps in place.
+    /// go on to, the next step wraps in place. Across worktrees it looks in just your messages;
+    /// a shell's tab, with none of them, it searches whole.
     #[cfg(feature = "terminal")]
     #[gpui::test]
     fn agents_find_in_all_worktrees_steps_into_the_next(cx: &mut TestAppContext) {
@@ -10063,10 +10064,13 @@ mod gpui_smoke_tests {
                     k.agents.tabs[&dir].tabs[0].view.clone(),
                     k.agents.tabs[&other].tabs[0].view.clone(),
                 );
-                // Scrolled up into its history, clear of what its shell prints.
-                there
-                    .read(cx)
-                    .feed(&format!("needle\r\n{}", "\r\n".repeat(40)));
+                // A message you sent, as Claude Code echoes it: on a row of its own, whether or
+                // not its shell's prompt is out yet. Scrolled up into its history, clear of what
+                // the shell prints.
+                there.read(cx).feed(&format!(
+                    "\r\n\x1b[48;2;55;55;55m❯ needle\x1b[49m\r\n{}",
+                    "\r\n".repeat(40)
+                ));
                 (here, there)
             })
             .unwrap();
@@ -10081,8 +10085,12 @@ mod gpui_smoke_tests {
         };
         act(cx, Box::new(TerminalFind));
         cx.simulate_input(window, "needle");
-        let tab = Some(("needle".to_string(), terminal::FindScope::Tab));
-        let all = Some(("needle".to_string(), terminal::FindScope::All));
+        let needle = |mine| terminal::FindQuery {
+            text: "needle".into(),
+            mine,
+        };
+        let tab = Some((needle(false), terminal::FindScope::Tab));
+        let all = Some((needle(true), terminal::FindScope::All));
         assert_eq!(
             handle
                 .read_with(cx, |_, cx| here.read(cx).find_query())

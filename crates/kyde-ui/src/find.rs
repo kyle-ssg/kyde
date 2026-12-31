@@ -1,7 +1,7 @@
 //! The find bar every ⌘F shares — terminal scrollback, the editor, diff panes: a query box, the
 //! match count, ↑ / ↓ / ×, (for find / replace) a replace row and (where it can search more
-//! than one place) a row of scopes, in a small panel floated at the top right of what it
-//! searches.
+//! than one place) a row of scopes with a tick box at its end, in a small panel floated at the
+//! top right of what it searches.
 use gpui::prelude::*;
 use gpui::{
     div, px, svg, AnyElement, App, Div, ElementId, MouseButton, MouseDownEvent, SharedString,
@@ -52,6 +52,7 @@ pub struct Bar {
     close: Option<OnClick>,
     replace: Option<(AnyElement, OnClick, OnClick)>,
     scopes: Vec<(SharedString, bool, SharedString, OnClick)>,
+    toggle: Option<(SharedString, bool, SharedString, OnClick)>,
 }
 
 impl Bar {
@@ -71,6 +72,7 @@ impl Bar {
             close: None,
             replace: None,
             scopes: Vec::new(),
+            toggle: None,
         }
     }
 
@@ -130,6 +132,20 @@ impl Bar {
     ) -> Self {
         self.scopes
             .push((label.into(), active, tip.into(), Box::new(f)));
+        self
+    }
+
+    /// A tick box at the end of the scopes' row, for what to take in there: `label`, ticked
+    /// when `on`, `tip` on hover, `f` on click.
+    #[must_use]
+    pub fn toggle(
+        mut self,
+        label: impl Into<SharedString>,
+        on: bool,
+        tip: impl Into<SharedString>,
+        f: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.toggle = Some((label.into(), on, tip.into(), Box::new(f)));
         self
     }
 }
@@ -237,6 +253,21 @@ impl RenderOnce for Bar {
                             .on_mouse_down(MouseButton::Left, f)
                     },
                 ))
+                .children(self.toggle.map(|(label, on, tip, f)| {
+                    div()
+                        .id("find-toggle")
+                        .ml_auto()
+                        .px_1()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .cursor_pointer()
+                        .text_color(t.line_number)
+                        .child(crate::checkbox_box(on))
+                        .child(label)
+                        .tooltip(crate::tip(tip))
+                        .on_mouse_down(MouseButton::Left, f)
+                }))
         });
         div()
             .id(self.id)
