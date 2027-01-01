@@ -725,7 +725,7 @@ impl Kyde {
                     .agents
                     .git
                     .get(wt)
-                    .is_some_and(|g| g.settled() && !g.landed && !g.gone)
+                    .is_some_and(|g| g.settled() && !g.landed)
         };
         if space.worktrees.iter().any(waits) {
             MERGED_SOON
@@ -2769,43 +2769,83 @@ impl Kyde {
         {
             return;
         }
-        let saved = (!self.agents.restored.contains(&wt))
-            .then(|| self.agents.cfg.tabs.get(&wt).cloned())
-            .flatten()
-            .filter(|v| !v.is_empty());
-        match saved {
-            Some(saved) => {
-                for t in saved {
-                    self.agents_reopen_tab(&wt, t, cx);
-                }
-            }
-            // A background agent is at work here: no agent of its own beside it (two on the
-            // same files) — the empty state says whose it is.
-            None if self.agents_subs_in(&wt).next().is_some() => {}
-            // Its latest Claude Code session, resumed — else, in a project's own checkout (or a
-            // scratch row), a fresh agent. A linked worktree with neither waits for you to
-            // start one: one an agent made (`git worktree add`) gets that agent's tab once it
-            // edits there, and a blank agent beside it would read as the one at work.
-            None => match self
-                .agents
-                .contexts
-                .get(&wt)
-                .and_then(|c| c.session.clone())
-            {
-                Some(id) => self.agents_resume_tab(wt, id, false, cx),
-                None if self.agents.cfg.spaces.iter().any(|s| s.path == wt)
-                    || self.agents.cfg.is_scratch(&wt) =>
-                {
-                    self.agents_new_tab(wt, true, None, cx);
-                }
-                None => {}
-            },
+        // A background agent is at work here: no agent of its own beside it (two on the same
+        // files) — the empty state says whose it is.
+        if self.agents_reopen_saved(&wt, cx) || self.agents_subs_in(&wt).next().is_some() {
+            return;
         }
+        // Its latest Claude Code session, resumed — else, in a project's own checkout (or a
+        // scratch row), a fresh agent. A linked worktree with neither waits for you to start
+        // one: one an agent made (`git worktree add`) gets that agent's tab once it edits
+        // there, and a blank agent beside it would read as the one at work.
+        match self
+            .agents
+            .contexts
+            .get(&wt)
+            .and_then(|c| c.session.clone())
+        {
+            Some(id) => self.agents_resume_tab(wt, id, false, cx),
+            None if self.agents.cfg.spaces.iter().any(|s| s.path == wt)
+                || self.agents.cfg.is_scratch(&wt) =>
+            {
+                self.agents_new_tab(wt, true, None, cx);
+            }
+            None => {}
+        }
+    }
+
+    /// Reopen the tabs worktree `wt` had at the last quit, unless it's been opened since.
+    /// Returns whether it had any.
+    fn agents_reopen_saved(&mut self, wt: &Path, cx: &mut Context<Self>) -> bool {
+        let saved = (!self.agents.restored.contains(wt))
+            .then(|| self.agents.cfg.tabs.get(wt).cloned())
+            .flatten()
+            .unwrap_or_default();
+        let any = !saved.is_empty();
+        for t in saved {
+            self.agents_reopen_tab(wt, t, cx);
+        }
+        any
+    }
+
+    /// Worktree `wt`'s folder is gone (removed outside Kyde while a tab kept its row), and a
+    /// shell started in a missing folder lands in `/`: a new tab there opens in its project's
+    /// own checkout instead, beside that one's tabs — and takes you along if you were on `wt`.
+    /// Returns where the tab goes: `wt` itself while its folder is there.
+    fn agents_new_tab_home(&mut self, wt: PathBuf, cx: &mut Context<Self>) -> PathBuf {
+        if wt.exists() {
+            return wt;
+        }
+        let Some(home) = self
+            .agents
+            .cfg
+            .space_of(&wt)
+            .filter(|s| !s.scratch && s.path != wt && s.path.exists())
+            .map(|s| s.path.clone())
+        else {
+            return wt;
+        };
+        // A tab of its own would mark it opened, and its saved ones would never come back.
+        self.agents_reopen_saved(&home, cx);
+        if self.agents.selected.as_ref() == Some(&wt) {
+            self.agents.selected = Some(home.clone());
+            self.agents.cfg.selected = Some(home.clone());
+            self.agents_reveal(&home);
+            self.agents_sync_project(home.clone(), cx);
+        }
+        self.agents.note = Some(format!(
+            "{}'s folder is gone — opened the tab in {} instead",
+            leaf_name(&wt),
+            leaf_name(&home)
+        ));
+        home
     }
 
     /// Open a tab in worktree `wt`. `agent` = type the start command into the fresh shell
     /// (herdr-style, so quitting the agent leaves you at a prompt in the worktree), seeded with
     /// a first `prompt` when given (an issue to work on, a PR to review); else a plain shell.
+    /// One without a task opens in the project's own checkout when `wt`'s folder is gone
+    /// ([`Self::agents_new_tab_home`]); a task is about `wt`'s branch, so it never goes there.
     pub(crate) fn agents_new_tab(
         &mut self,
         wt: PathBuf,
@@ -2813,6 +2853,11 @@ impl Kyde {
         prompt: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        let wt = if prompt.is_none() {
+            self.agents_new_tab_home(wt, cx)
+        } else {
+            wt
+        };
         let line = agent.then(|| {
             let cmd = self.agents.cfg.default_command();
             match &prompt {
@@ -13706,8 +13751,8 @@ fn worktree_title(space: Option<&Path>, wt: &Path) -> String {
 /// A row's git badges: ↑ + unpushed commits, ✎ + uncommitted files — or a ✓ when it's clean
 /// and everything is pushed (the tooltip spells them out). `merged` (its branch's pull
 /// request is) leads with a merge mark: in the accent colour, alone, when nothing is left —
-/// safe to close — and in the modified colour, before the counts, when work is. Nothing
-/// outside git.
+/// safe to close — and in the modified colour, before the counts, when work is. A worktree
+/// whose folder is gone says just that. Nothing outside git.
 fn git_badges(
     id: impl Into<gpui::ElementId>,
     g: Option<&crate::agents::WtGit>,
@@ -13726,8 +13771,16 @@ fn git_badges(
             .flex_none()
             .text_size(px(t.ui_font_size - 1.0))
             .tooltip(ui::tip(tip))
+            .when(g.gone, |d| {
+                d.child(
+                    div()
+                        .debug_selector(|| "agents-folder-gone".into())
+                        .text_color(t.status_conflict)
+                        .child("folder gone"),
+                )
+            })
             // Icons + counts; the tooltip spells them out.
-            .when(merged, |d| {
+            .when(merged && !g.gone, |d| {
                 d.child(svg().path("icons/git-merge.svg").size(px(12.0)).text_color(
                     if g.settled() {
                         t.primary

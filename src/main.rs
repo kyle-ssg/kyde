@@ -10552,6 +10552,66 @@ mod gpui_smoke_tests {
             .unwrap();
     }
 
+    /// A worktree removed under its agent (another one ran `git worktree remove`) keeps its row
+    /// while that agent runs: the row says the folder is gone rather than ticking it as clean,
+    /// and a new tab there opens in the project's own checkout (a shell started in a missing
+    /// folder lands in `/`), beside the tabs that one had at the last quit.
+    #[cfg(feature = "terminal")]
+    #[gpui::test]
+    fn agents_new_tab_on_a_gone_worktree_opens_in_its_project(cx: &mut TestAppContext) {
+        let (handle, dir) = boot(cx);
+        let wt = dir.with_extension("removed");
+        git(
+            &dir,
+            &["worktree", "add", "-q", wt.to_str().unwrap(), "-b", "gone"],
+        );
+        let wt = wt.canonicalize().unwrap();
+        handle
+            .update(cx, |k, _w, cx| {
+                k.agents.cfg.setup_done = true;
+                k.agents.cfg.command = "true".into(); // never launch a real agent in tests
+                k.agents.cfg.spaces = vec![kyde_config::agents::Space {
+                    path: dir.clone(),
+                    worktrees: vec![wt.clone()],
+                    ..Default::default()
+                }];
+                let shell = kyde_config::agents::SavedTab::default();
+                k.agents.cfg.tabs.insert(dir.clone(), vec![shell]);
+                k.switch_mode(Mode::Agents, cx);
+                k.agents_new_tab(wt.clone(), true, None, cx);
+                k.agents_select(wt.clone(), cx);
+            })
+            .unwrap();
+        let mut vcx = gpui::VisualTestContext::from_window(handle.into(), cx);
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("agents-folder-gone").is_none());
+
+        git(
+            &dir,
+            &["worktree", "remove", "--force", wt.to_str().unwrap()],
+        );
+        let (_, g) = agents::read_git(&wt, None).expect("a gone folder still reads");
+        assert!(!g.settled(), "no ✓ for a folder that isn't there");
+        handle
+            .update(&mut vcx, |k, _w, cx| {
+                k.agents.git.insert(wt.clone(), g);
+                cx.notify();
+            })
+            .unwrap();
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("agents-folder-gone").is_some());
+
+        handle
+            .update(&mut vcx, |k, _w, cx| {
+                k.agents_new_tab_here(cx);
+                assert_eq!(k.agents.tabs[&wt].tabs.len(), 1);
+                let home: Vec<bool> = k.agents.tabs[&dir].tabs.iter().map(|t| t.agent).collect();
+                assert_eq!(home, [false, true], "its saved shell, then the new agent");
+                assert_eq!(k.agents.selected.as_ref(), Some(&dir), "and you with it");
+            })
+            .unwrap();
+    }
+
     /// A restarted agent (`ky agent restart`, #252) takes its old tab's place in the strip:
     /// same spot, same name, and shown if that tab was.
     #[cfg(all(feature = "terminal", unix))]
