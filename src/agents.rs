@@ -1397,15 +1397,20 @@ pub(crate) struct WtGit {
 }
 
 impl WtGit {
-    /// Nothing uncommitted, nothing unpushed: removing the worktree loses no work.
+    /// Nothing uncommitted, nothing unpushed: removing the worktree loses no work. Never said
+    /// of a folder that's gone: there was nothing to read.
     pub fn settled(self) -> bool {
-        self.changed == 0 && self.ahead == 0
+        !self.gone && self.changed == 0 && self.ahead == 0
     }
 }
 
 /// What a row's git badges say in words (their tooltip). `merged`: its branch's pull request
 /// is — "safe to close" once nothing is left here, "with leftover work" while something is.
 pub(crate) fn git_tip(g: WtGit, merged: bool) -> String {
+    if g.gone {
+        return "Its folder was removed outside Kyde · new tabs open in the project's own checkout"
+            .into();
+    }
     let count = |n: usize, what: &str| format!("{n} {what}{}", if n == 1 { "" } else { "s" });
     let left: Vec<String> = [
         (g.changed > 0).then(|| count(g.changed, "uncommitted change")),
