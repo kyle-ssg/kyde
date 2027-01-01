@@ -1989,7 +1989,7 @@ struct PrFeedback {
 struct AgentFind {
     /// Bumped per count asked for; a count lands only if no newer one was.
     gen: u64,
-    query: String,
+    query: terminal::FindQuery,
     /// Matches per tab id.
     counts: std::collections::HashMap<String, usize>,
 }
@@ -10040,7 +10040,8 @@ mod gpui_smoke_tests {
     /// An agent tab's ⌘F finds in just that tab: stepping past its matches (none here) stays
     /// put. ⌘⇧F widens it to every worktree's tabs: the step then shows the worktree whose tab
     /// has one, its find carried over with the keyboard in its box — and with no other tab to
-    /// go on to, the next step wraps in place.
+    /// go on to, the next step wraps in place. Across worktrees it looks in just your messages;
+    /// a shell's tab, with none of them, it searches whole.
     #[cfg(feature = "terminal")]
     #[gpui::test]
     fn agents_find_in_all_worktrees_steps_into_the_next(cx: &mut TestAppContext) {
@@ -10063,10 +10064,13 @@ mod gpui_smoke_tests {
                     k.agents.tabs[&dir].tabs[0].view.clone(),
                     k.agents.tabs[&other].tabs[0].view.clone(),
                 );
-                // Scrolled up into its history, clear of what its shell prints.
-                there
-                    .read(cx)
-                    .feed(&format!("needle\r\n{}", "\r\n".repeat(40)));
+                // A message you sent, as Claude Code echoes it: on a row of its own, whether or
+                // not its shell's prompt is out yet. Scrolled up into its history, clear of what
+                // the shell prints.
+                there.read(cx).feed(&format!(
+                    "\r\n\x1b[48;2;55;55;55m❯ needle\x1b[49m\r\n{}",
+                    "\r\n".repeat(40)
+                ));
                 (here, there)
             })
             .unwrap();
@@ -10081,8 +10085,12 @@ mod gpui_smoke_tests {
         };
         act(cx, Box::new(TerminalFind));
         cx.simulate_input(window, "needle");
-        let tab = Some(("needle".to_string(), terminal::FindScope::Tab));
-        let all = Some(("needle".to_string(), terminal::FindScope::All));
+        let needle = |mine| terminal::FindQuery {
+            text: "needle".into(),
+            mine,
+        };
+        let tab = Some((needle(false), terminal::FindScope::Tab));
+        let all = Some((needle(true), terminal::FindScope::All));
         assert_eq!(
             handle
                 .read_with(cx, |_, cx| here.read(cx).find_query())
@@ -10513,20 +10521,93 @@ mod gpui_smoke_tests {
 
     /// A worktree removed outside Kyde while a tab kept its row (its agent ran `git worktree
     /// remove`) has nothing left to lose: the Clean Up window ticks it, rather than waiting on
-    /// git state it can never read.
+    /// git state it can never read — or on that agent, back at its prompt with no folder to
+    /// work in. One at work, or whose last reply you haven't read, still keeps the row.
     #[cfg(feature = "terminal")]
     #[gpui::test]
     fn agents_cleanup_ticks_a_worktree_whose_folder_is_gone(cx: &mut TestAppContext) {
         let (handle, dir) = boot(cx);
         let wt = dir.with_extension("gone");
-        let (_, g) = agents::read_git(&wt, None).expect("a gone folder still reads");
+        std::fs::create_dir(&wt).unwrap();
         handle
             .update(cx, |k, _w, cx| {
+                k.agents.cfg.command = "true".into(); // never launch a real agent in tests
                 k.switch_mode(Mode::Agents, cx);
                 k.agents_add_space(dir.clone(), cx);
                 k.agents.cfg.spaces[0].worktrees.push(wt.clone());
+                k.agents_new_tab(wt.clone(), true, None, cx);
+                std::fs::remove_dir(&wt).unwrap();
+                let (_, g) = agents::read_git(&wt, None).expect("a gone folder still reads");
                 k.agents.git.insert(wt.clone(), g);
-                assert!(k.agents_finished_worktrees().contains(&wt));
+                let mut ticked = |shown| {
+                    k.agents.tabs.get_mut(&wt).unwrap().tabs[0].shown = shown;
+                    k.agents_finished_worktrees().contains(&wt)
+                };
+                assert!(ticked(agents::AgentState::Idle), "at its prompt");
+                assert!(!ticked(agents::AgentState::Working), "at work");
+                assert!(!ticked(agents::AgentState::Unseen), "reply not read yet");
+                k.agents.tabs.remove(&wt);
+                assert!(k.agents_finished_worktrees().contains(&wt), "no tab");
+            })
+            .unwrap();
+    }
+
+    /// A worktree removed under its agent (another one ran `git worktree remove`) keeps its row
+    /// while that agent runs: the row says the folder is gone rather than ticking it as clean,
+    /// and a new tab there opens in the project's own checkout (a shell started in a missing
+    /// folder lands in `/`), beside the tabs that one had at the last quit.
+    #[cfg(feature = "terminal")]
+    #[gpui::test]
+    fn agents_new_tab_on_a_gone_worktree_opens_in_its_project(cx: &mut TestAppContext) {
+        let (handle, dir) = boot(cx);
+        let wt = dir.with_extension("removed");
+        git(
+            &dir,
+            &["worktree", "add", "-q", wt.to_str().unwrap(), "-b", "gone"],
+        );
+        let wt = wt.canonicalize().unwrap();
+        handle
+            .update(cx, |k, _w, cx| {
+                k.agents.cfg.setup_done = true;
+                k.agents.cfg.command = "true".into(); // never launch a real agent in tests
+                k.agents.cfg.spaces = vec![kyde_config::agents::Space {
+                    path: dir.clone(),
+                    worktrees: vec![wt.clone()],
+                    ..Default::default()
+                }];
+                let shell = kyde_config::agents::SavedTab::default();
+                k.agents.cfg.tabs.insert(dir.clone(), vec![shell]);
+                k.switch_mode(Mode::Agents, cx);
+                k.agents_new_tab(wt.clone(), true, None, cx);
+                k.agents_select(wt.clone(), cx);
+            })
+            .unwrap();
+        let mut vcx = gpui::VisualTestContext::from_window(handle.into(), cx);
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("agents-folder-gone").is_none());
+
+        git(
+            &dir,
+            &["worktree", "remove", "--force", wt.to_str().unwrap()],
+        );
+        let (_, g) = agents::read_git(&wt, None).expect("a gone folder still reads");
+        assert!(!g.settled(), "no ✓ for a folder that isn't there");
+        handle
+            .update(&mut vcx, |k, _w, cx| {
+                k.agents.git.insert(wt.clone(), g);
+                cx.notify();
+            })
+            .unwrap();
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("agents-folder-gone").is_some());
+
+        handle
+            .update(&mut vcx, |k, _w, cx| {
+                k.agents_new_tab_here(cx);
+                assert_eq!(k.agents.tabs[&wt].tabs.len(), 1);
+                let home: Vec<bool> = k.agents.tabs[&dir].tabs.iter().map(|t| t.agent).collect();
+                assert_eq!(home, [false, true], "its saved shell, then the new agent");
+                assert_eq!(k.agents.selected.as_ref(), Some(&dir), "and you with it");
             })
             .unwrap();
     }
