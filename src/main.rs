@@ -10521,20 +10521,33 @@ mod gpui_smoke_tests {
 
     /// A worktree removed outside Kyde while a tab kept its row (its agent ran `git worktree
     /// remove`) has nothing left to lose: the Clean Up window ticks it, rather than waiting on
-    /// git state it can never read.
+    /// git state it can never read — or on that agent, back at its prompt with no folder to
+    /// work in. One at work, or whose last reply you haven't read, still keeps the row.
     #[cfg(feature = "terminal")]
     #[gpui::test]
     fn agents_cleanup_ticks_a_worktree_whose_folder_is_gone(cx: &mut TestAppContext) {
         let (handle, dir) = boot(cx);
         let wt = dir.with_extension("gone");
-        let (_, g) = agents::read_git(&wt, None).expect("a gone folder still reads");
+        std::fs::create_dir(&wt).unwrap();
         handle
             .update(cx, |k, _w, cx| {
+                k.agents.cfg.command = "true".into(); // never launch a real agent in tests
                 k.switch_mode(Mode::Agents, cx);
                 k.agents_add_space(dir.clone(), cx);
                 k.agents.cfg.spaces[0].worktrees.push(wt.clone());
+                k.agents_new_tab(wt.clone(), true, None, cx);
+                std::fs::remove_dir(&wt).unwrap();
+                let (_, g) = agents::read_git(&wt, None).expect("a gone folder still reads");
                 k.agents.git.insert(wt.clone(), g);
-                assert!(k.agents_finished_worktrees().contains(&wt));
+                let mut ticked = |shown| {
+                    k.agents.tabs.get_mut(&wt).unwrap().tabs[0].shown = shown;
+                    k.agents_finished_worktrees().contains(&wt)
+                };
+                assert!(ticked(agents::AgentState::Idle), "at its prompt");
+                assert!(!ticked(agents::AgentState::Working), "at work");
+                assert!(!ticked(agents::AgentState::Unseen), "reply not read yet");
+                k.agents.tabs.remove(&wt);
+                assert!(k.agents_finished_worktrees().contains(&wt), "no tab");
             })
             .unwrap();
     }

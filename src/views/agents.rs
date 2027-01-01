@@ -6744,7 +6744,9 @@ impl Kyde {
     /// wherever that one is shown. Once its work is merged, a tab sitting
     /// at its prompt has nothing left to do: it doesn't wait out the quiet spell the cleanup
     /// needs before judging (reopening the worktree resumes its session, which restarts it),
-    /// nor for you to look at what it last said — the row already reads safe to close.
+    /// nor for you to look at what it last said — the row already reads safe to close. Nor
+    /// does one whose folder is gone ([`crate::agents::WtGit::gone`]), once you've read its
+    /// last reply: the branch went with the folder, so its merge can't be told any more.
     fn agents_wt_busy(&self, wt: &Path) -> Option<&'static str> {
         let tabs = self
             .agents
@@ -6752,6 +6754,7 @@ impl Kyde {
             .get(wt)
             .map_or(&[][..], |g| g.tabs.as_slice());
         let merged = self.agents_wt_merged(wt);
+        let gone = self.agents.git.get(wt).is_some_and(|g| g.gone);
         let own = tabs
             .iter()
             .filter(|t| match t.shown {
@@ -6759,6 +6762,7 @@ impl Kyde {
                 // Closing it would end its background agents too.
                 _ if !t.subs.is_empty() => true,
                 AgentState::Unseen | AgentState::Idle | AgentState::None if merged => false,
+                AgentState::Idle | AgentState::None if gone => false,
                 _ => t.verdict.is_none(),
             })
             .map(|t| t.shown)
