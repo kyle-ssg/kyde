@@ -45,6 +45,13 @@ See [RELEASING.md](RELEASING.md) for how releases are cut.
 * use the system command shell when opening the embedded terminal on Windows
 * **linux:** the AppImage starts on glibc 2.35 and newer (Ubuntu 22.04, Debian 12, Linux Mint 21), not only on 2.39+
 
+## [2.35.1](https://github.com/kyle-ssg/kyde/compare/kyde-v2.35.0...kyde-v2.35.1) (2027-01-01)
+
+
+### Bug Fixes
+
+* **agents:** Clean Up ticks a deleted worktree whose agent is at its prompt ([#338](https://github.com/kyle-ssg/kyde/issues/338)) ([b1558f2](https://github.com/kyle-ssg/kyde/commit/b1558f2d87ab094dda250473d014dc9609bca1e1))
+
 ## [2.35.0](https://github.com/kyle-ssg/kyde/compare/kyde-v2.34.1...kyde-v2.35.0) (2026-12-31)
 
 
