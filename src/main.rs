@@ -6541,36 +6541,66 @@ mod gpui_smoke_tests {
             .unwrap();
     }
 
-    /// A picture taller than its pane opens with all of it in view: its box is the pane's
-    /// (it is scaled down inside it), not the pane's width at the picture's shape, hanging
-    /// off the bottom.
+    /// A picture bigger than its pane, whatever its shape, opens with all of it in view, and
+    /// leaves the pane the size it was: a tall one hung off the bottom, and a wide one
+    /// stretched the pane past the window's right edge, taking the zoom controls with it.
     #[gpui::test]
-    fn a_tall_image_opens_with_the_whole_picture_in_its_pane(cx: &mut TestAppContext) {
+    fn a_big_image_opens_with_the_whole_picture_in_its_pane(cx: &mut TestAppContext) {
         let (handle, dir) = boot(cx);
-        image::RgbaImage::new(100, 4000)
-            .save(dir.join("tall.png"))
-            .unwrap();
-        handle
-            .update(cx, |k, _w, cx| {
-                k.switch_mode(Mode::Browse, cx);
-                k.open_file(PathBuf::from("tall.png"), cx);
-            })
-            .unwrap();
-        let mut vcx = gpui::VisualTestContext::from_window(handle.into(), cx);
-        // The picture loads, then the pane's size is known a frame after it first paints.
-        for _ in 0..4 {
-            vcx.update(|w, _| w.refresh());
-            vcx.run_until_parked();
+        let shapes = [("tall.png", 100, 4000), ("wide.png", 4000, 500)];
+        for (name, w, h) in shapes {
+            image::RgbaImage::new(w, h).save(dir.join(name)).unwrap();
         }
-        let pane = handle
-            .update(&mut vcx, |k, _w, _cx| k.browse.image_zoom.pane_bounds())
-            .unwrap();
-        let picture = vcx.debug_bounds("image-preview").expect("the picture");
-        assert!(pane.size.height > gpui::px(100.0), "{pane:?}");
-        assert!(
-            picture.top() >= pane.top() && picture.bottom() <= pane.bottom(),
-            "the picture {picture:?} hangs out of its pane {pane:?}"
-        );
+        let mut vcx = gpui::VisualTestContext::from_window(handle.into(), cx);
+        for (mode, which) in [
+            (Mode::Browse, ImagePane::Browse),
+            (Mode::Commit, ImagePane::Diff),
+        ] {
+            for (name, ..) in shapes {
+                handle
+                    .update(&mut vcx, |k, _w, cx| {
+                        k.switch_mode(mode, cx);
+                        match mode {
+                            Mode::Browse => k.open_file(PathBuf::from(name), cx),
+                            _ => k.diff.image = Some(PathBuf::from(name)),
+                        }
+                    })
+                    .unwrap();
+                // The picture loads, then the pane's size is known a frame after it paints.
+                for _ in 0..4 {
+                    vcx.update(|w, _| w.refresh());
+                    vcx.run_until_parked();
+                }
+                let (pane, window) = handle
+                    .update(&mut vcx, |k, w, _cx| {
+                        (k.image_zoom(which).pane_bounds(), w.viewport_size())
+                    })
+                    .unwrap();
+                let picture = vcx.debug_bounds("image-preview").expect("the picture");
+                assert!(pane.size.height > gpui::px(100.0), "{name}: {pane:?}");
+                assert!(
+                    pane.right() <= window.width && pane.bottom() <= window.height,
+                    "{name}: the pane {pane:?} is bigger than the window {window:?}"
+                );
+                assert!(
+                    pane.contains(&picture.origin) && pane.contains(&picture.bottom_right()),
+                    "{name}: the picture {picture:?} hangs out of its pane {pane:?}"
+                );
+                // Zoomed, the picture overflows and scrolls; the pane still doesn't move.
+                handle
+                    .update(&mut vcx, |k, _w, cx| {
+                        let abs = k.repo_root.clone().unwrap().join(name);
+                        k.image_zoom(which).preset(abs, 2.0);
+                        cx.notify();
+                    })
+                    .unwrap();
+                vcx.run_until_parked();
+                let after = handle
+                    .update(&mut vcx, |k, _w, _cx| k.image_zoom(which).pane_bounds())
+                    .unwrap();
+                assert_eq!(after, pane, "{name}: zooming resized the pane");
+            }
+        }
     }
 
     /// Tab state machine: opening files appends unique permanent tabs and activates the last;

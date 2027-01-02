@@ -244,8 +244,12 @@ impl Kyde {
             .relative()
             .size_full()
             .child(
+                // `absolute` is load-bearing: in the flow, a wide picture (fitted or zoomed)
+                // stretched the pane past the window's edge, so it was fitted to a pane far
+                // wider than the one on screen, with its far side and the controls cut off.
                 div()
                     .id(id)
+                    .absolute()
                     .size_full()
                     .flex()
                     .items_start()
