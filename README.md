@@ -47,12 +47,22 @@ A home for Claude Code (or any agent CLI): projects → worktrees → tabs, each
 * **GitHub in the sidebar** — issues and PRs render in-app with comments, commits, changed files and checks. Comment or close without opening a browser.
 * **New task, new worktree** — ask a busy agent for something unrelated and it moves itself to a clean worktree.
 * **Outlives the window** — quit Kyde and working agents finish their task; reopen and every session picks up where it left off.
-* **Cleans up** — spots merged or finished work and closes its tabs and worktrees.
+* **Something new** — every PR waiting on you, across all your projects, on one screen. Tick the ones you want and each gets its own agent, to review it or to act on the comments on yours.
+* **Auto-review** — watch a project and PRs that need your review get one as they arrive, and another when new commits land. An agent that's sure fixes the small stuff and approves or comments; one that isn't asks you.
+* **Clean Up** — one window to merge your approved PRs and close finished tabs and worktrees. Anything with work left to lose starts unticked.
 * **Scriptable** — `ky agent …` drives agents from the shell, so agents can drive each other.
 * **Agents only** — hide the rest of the IDE when the agents are all you need. One click opens a worktree in the editor.
 
 <p align="center">
   <img src="assets/screenshots/agents.png" alt="Kyde's Agents view: a project's worktrees in the sidebar with status dots and git badges, and the selected worktree's Claude Code agent running in its tab" width="900">
+</p>
+
+<p align="center">
+  <img src="assets/screenshots/something-new.png" alt="Kyde's Something new screen: a pull request ticked for an agent to review, and a watched project whose pull requests were reviewed and re-reviewed automatically, each with what was posted to GitHub" width="900">
+</p>
+
+<p align="center">
+  <img src="assets/screenshots/cleanup.png" alt="Kyde's Clean Up window: approved pull requests ready to merge, and worktrees whose changes are on main ticked for removal while one with uncommitted changes is left alone" width="600">
 </p>
 
 ### Git: side-by-side diff and 3-way merge

@@ -4332,6 +4332,38 @@ fn approved_pr(number: u64, title: &str) -> kyde_git::github::ApprovedPr {
     }
 }
 
+/// The `agents-cleanup` shot: the Clean Up window, with made-up approved pull requests to
+/// merge — `KYDE_SHOT_REFUSED`: two more, one GitHub would refuse and one it did.
+#[cfg(feature = "terminal")]
+fn shot_cleanup(view: &mut Kyde, cx: &mut Context<Kyde>) {
+    // Taken for being read already, so nothing asks GitHub over the made-up ones.
+    view.agents.approved.checking = true;
+    view.agents_cleanup_now(cx);
+    let pr = approved_pr;
+    let mut found = vec![
+        pr(301, "Find: whole-word toggle"),
+        pr(304, "Resume a worktree's sessions on open"),
+        kyde_git::github::ApprovedPr {
+            checks: "FAILURE".into(),
+            ..pr(309, "Retry a dropped review")
+        },
+    ];
+    let refused = std::env::var_os("KYDE_SHOT_REFUSED").is_some();
+    if refused {
+        found.push(kyde_git::github::ApprovedPr {
+            block: Some("This branch has conflicts that must be resolved"),
+            ..pr(312, "Fold the bulk window by project")
+        });
+        found.push(pr(315, "Name the open PR a worktree waits on"));
+    }
+    let space = view.agents.cfg.spaces[0].path.clone();
+    view.agents_set_approved(vec![(space, Ok(found))], cx);
+    if let (true, Some(r)) = (refused, view.agents.approved.rows.last_mut()) {
+        r.ticked = Some(false);
+        r.merge = MergeStep::Refused("Head branch was modified".into());
+    }
+}
+
 /// Drive `Kyde` into one named screenshot state. Called only when `KYDE_SHOT` is set
 /// (see the call site in `main`). Each arm assumes the open project is this repo and sets
 /// the exact plugin install set it needs so highlighting / the install banner are
@@ -4723,8 +4755,8 @@ fn apply_shot(view: &mut Kyde, name: &str, window: &mut Window, cx: &mut Context
         // same projects, the first watched, its `…` menu open. `agents-watching` (manual,
         // validation): the Pull Requests screen with the second project watched — GitHub just
         // checked, three hand-overs under it — and three PRs handed over to be watched. `agents-own-use` (manual, validation): the window of Kyde's
-        // own Claude calls open, from the record in KYDE_AGENTS_DIR. `agents-cleanup` (manual,
-        // validation): the Clean Up window, with made-up approved pull requests to merge.
+        // own Claude calls open, from the record in KYDE_AGENTS_DIR. `agents-cleanup`: the Clean
+        // Up window ([`shot_cleanup`]).
         #[cfg(feature = "terminal")]
         "agents" | "agents-background" | "agents-code" | "agents-groups" | "agents-add"
         | "agents-model" | "agents-actions" | "agents-bulk" | "agents-watch-menu"
@@ -4897,29 +4929,14 @@ fn apply_shot(view: &mut Kyde, name: &str, window: &mut Window, cx: &mut Context
                 view.agents_open_own_use(cx);
             }
             if name == "agents-cleanup" {
-                // Taken for being read already, so nothing asks GitHub over the made-up ones.
-                view.agents.approved.checking = true;
-                view.agents_cleanup_now(cx);
-                let pr = approved_pr;
-                let found = vec![
-                    pr(301, "Find: whole-word toggle"),
-                    pr(304, "Resume a worktree's sessions on open"),
-                    kyde_git::github::ApprovedPr {
-                        checks: "FAILURE".into(),
-                        ..pr(309, "Retry a dropped review")
-                    },
-                    kyde_git::github::ApprovedPr {
-                        block: Some("This branch has conflicts that must be resolved"),
-                        ..pr(312, "Fold the bulk window by project")
-                    },
-                    pr(315, "Name the open PR a worktree waits on"),
-                ];
-                let space = view.agents.cfg.spaces[0].path.clone();
-                view.agents_set_approved(vec![(space, Ok(found))], cx);
-                if let Some(r) = view.agents.approved.rows.last_mut() {
-                    r.ticked = Some(false);
-                    r.merge = MergeStep::Refused("Head branch was modified".into());
-                }
+                // Opened once git is read and the agents have gone quiet, as when you open it:
+                // what's ticked is worked out then.
+                cx.spawn(async move |this, cx| {
+                    let settle = std::time::Duration::from_secs(5);
+                    cx.background_executor().timer(settle).await;
+                    this.update(cx, shot_cleanup).ok();
+                })
+                .detach();
             }
             if matches!(
                 name,

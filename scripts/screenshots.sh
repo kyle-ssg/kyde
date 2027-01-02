@@ -217,7 +217,7 @@ esac
 # git badges. Their agents are scripts/shot-agent.sh, whose scene each folder name picks; the
 # order here is the order apply_shot gives them their titles and dots.
 case "${1:-all}" in
-all | agents | agents-actions)
+all | agents | agents-actions | agents-watching)
     echo "==> generating agents fixture (clone + four worktrees)"
     AG="$FIX/kyde-agents"
     rm -rf "$AG"
@@ -249,6 +249,50 @@ all | agents | agents-actions)
     printf '\n// whole-word matching\n' >> "$WT4/crates/kyde-ui/src/select.rs"
     git -C "$WT4" commit -qam "feat(find): whole-word toggle"
     AGENTS_WTS="$WT1:$WT2:$WT3:$WT4"
+    # Two more projects for the Something new screen, which groups pull requests by project.
+    AGENTS_PROJECTS=""
+    for p in website api; do
+        git init -q -b main "$AG/$p"
+        git -C "$AG/$p" -c user.email=shot@example.com -c user.name="Kyde Screenshots" \
+            -c commit.gpgsign=false commit -q --allow-empty -m "Initial commit"
+        AGENTS_PROJECTS="${AGENTS_PROJECTS:+$AGENTS_PROJECTS:}$AG/$p"
+    done
+    ;;
+esac
+
+# cleanup fixture: a clone with two worktrees whose work has landed on origin/main
+# (squash-merged, so Clean Up ticks them) around one with uncommitted changes (left unticked).
+case "${1:-all}" in
+all | agents-cleanup)
+    echo "==> generating cleanup fixture (clone + three worktrees)"
+    CL="$FIX/kyde-cleanup"
+    rm -rf "$CL"
+    mkdir -p "$CL"
+    CLEAN_REPO="$CL/kyde"
+    # An origin of its own to land the work on: Kyde fetches, so it has to be there for real.
+    git clone --quiet --bare --no-hardlinks "$ROOT" "$CL/origin.git"
+    git -C "$CL/origin.git" update-ref refs/heads/main HEAD
+    git -C "$CL/origin.git" symbolic-ref HEAD refs/heads/main
+    git clone --quiet "$CL/origin.git" "$CLEAN_REPO"
+    git -C "$CLEAN_REPO" config user.email "shot@example.com"
+    git -C "$CLEAN_REPO" config user.name "Kyde Screenshots"
+    git -C "$CLEAN_REPO" config commit.gpgsign false
+    CLEAN_WTS=""
+    for b in feat/tab-hover fix/push-upstream feat/line-stats; do
+        wt="$CL/kyde-${b#*/}"
+        git -C "$CLEAN_REPO" worktree add -q -b "$b" "$wt"
+        CLEAN_WTS="${CLEAN_WTS:+$CLEAN_WTS:}$wt"
+    done
+    printf '\n// upstream on first push\n' >> "$CL/kyde-push-upstream/src/views/push.rs"
+    printf '\n// upstream on first push\n' >> "$CL/kyde-push-upstream/crates/kyde-git/src/lib.rs"
+    for f in tab-hover:tab line-stats:stats; do
+        wt="$CL/kyde-${f%:*}"
+        printf '\n// %s\n' "${f%:*}" >> "$wt/crates/kyde-ui/src/${f#*:}.rs"
+        git -C "$wt" commit -qam "feat(ui): ${f%:*}"
+        git -C "$CLEAN_REPO" merge -q --squash "feat/${f%:*}" >/dev/null 2>&1
+        git -C "$CLEAN_REPO" commit -qm "feat(ui): ${f%:*} (squashed)"
+    done
+    git -C "$CLEAN_REPO" push -q origin main
     ;;
 esac
 
@@ -263,10 +307,11 @@ shoot() {
     env XDG_CONFIG_HOME="$CFG" XDG_DATA_HOME="$DATA" KYDE_SHOT="$name" "$@" "$BIN" "$ROOT" >/dev/null 2>&1 &
     local pid=$!
 
-    # rollback / plugins-window / merge / local-history open a second (modal) window;
+    # rollback / plugins-window / merge / local-history / agents-cleanup open a second (modal)
+    # window;
     # the rest have one.
     local need=1
-    case "$name" in rollback|plugins-window|merge|merge-conflicts|local-history|changelog) need=2 ;; esac
+    case "$name" in rollback|plugins-window|merge|merge-conflicts|local-history|changelog|agents-cleanup) need=2 ;; esac
 
     local tries=0 count=0
     while [ $tries -lt 80 ]; do
@@ -284,7 +329,7 @@ shoot() {
     if [ "$mode" = region ]; then focus_only_kyde "$pid"; fi
     sleep 1  # let the hide settle + async layout / modal open / first paint settle
     # The agents' dots settle from "working" (fresh output) to idle / done.
-    case "$name" in agents | agents-actions) sleep 2 ;; esac
+    case "$name" in agents | agents-actions | agents-watching) sleep 2 ;; esac
 
     # Fix the capture target now the window exists (window id for full-bleed; largest-window
     # rect for a modal-over-main shot).
@@ -375,7 +420,7 @@ shoot_welcome_gif() {
 # (FPS counter, GIF burst) and run manually on demand:
 #   ./scripts/screenshots.sh fps
 #   ./scripts/screenshots.sh welcome-gif
-declare -a ALL=(git-diff light plugins plugins-window markdown-support go-to-file find-in-files find-diff rollback history local-history merge-conflicts merge terminal agents agents-actions)
+declare -a ALL=(git-diff light plugins plugins-window markdown-support go-to-file find-in-files find-diff rollback history local-history merge-conflicts merge terminal agents agents-actions agents-cleanup agents-watching)
 want="${1:-all}"
 
 MAX_TRIES="${MAX_TRIES:-5}"
@@ -416,6 +461,9 @@ run_one() {
         agents)           shoot_until agents           agents.png           window KYDE_SHOT_REPO="$AGENTS_REPO" KYDE_SHOT_WORKTREES="$AGENTS_WTS" KYDE_SHOT_AGENT_CMD="bash $ROOT/scripts/shot-agent.sh" ;;
         # The hero's front window: the same scene with the Actions palette over it, on glass.
         agents-actions)   shoot_until agents-actions   agents-actions.png   region KYDE_SHOT_OWN_FINDER=1 KYDE_SHOT_REPO="$AGENTS_REPO" KYDE_SHOT_WORKTREES="$AGENTS_WTS" KYDE_SHOT_AGENT_CMD="bash $ROOT/scripts/shot-agent.sh" ;;
+        # The Clean Up window alone (it's the frontmost one), not the main window behind it.
+        agents-cleanup)   shoot_until agents-cleanup   cleanup.png          window KYDE_SHOT_REPO="$CLEAN_REPO" KYDE_SHOT_WORKTREES="$CLEAN_WTS" KYDE_SHOT_AGENT_CMD="bash $ROOT/scripts/shot-agent.sh" ;;
+        agents-watching)  shoot_until agents-watching  something-new.png    window KYDE_SHOT_REPO="$AGENTS_REPO" KYDE_SHOT_WORKTREES="$AGENTS_WTS" KYDE_SHOT_PROJECTS="$AGENTS_PROJECTS" KYDE_SHOT_AGENT_CMD="bash $ROOT/scripts/shot-agent.sh" ;;
         changelog)        shoot_until changelog        changelog.png        region ;;
         fps)              shoot_until fps              fps.png              window KYDE_SHOT_FILE="$LOCK_REL" ;;
         welcome-gif)      shoot_welcome_gif ;;
